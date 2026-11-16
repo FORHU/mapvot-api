@@ -1,0 +1,46 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: mapvot-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mapvot
+      POSTGRES_PASSWORD: mapvot_dev_password
+      POSTGRES_DB: mapvot
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mapvot -d mapvot"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: mapvot-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  sqs:
+    image: softwaremill/elasticmq-native:latest
+    container_name: mapvot-sqs
+    restart: unless-stopped
+    ports:
+      - "9324:9324"
+      - "9325:9325"
+    volumes:
+      - ./docker/elasticmq.conf:/opt/elasticmq.conf
+
+volumes:
+  pgdata:
+  redisdata:
