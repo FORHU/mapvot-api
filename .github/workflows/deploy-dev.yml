@@ -14,9 +14,8 @@ name: Deploy Dev
 #   1. Host port: allocate one in /etc/caddy/sites/00-PORTS.md on the host and
 #      set variable MAPVOT_DEV_HOST_PORT in the `staging` environment. The deploy refuses to run
 #      without it rather than guessing a port another project owns.
-#   2. Host env file /opt/forhu-dev/mapvot-api.env (hand-written, chmod 600) with
-#      DATABASE_URL and REDIS_URL, like the other <project>-api.env files there.
-#      The deploy only reads it; it never overwrites it. The database needs the
+#   2. Secrets DATABASE_URL and REDIS_URL in the `staging` environment (the
+#      preflight refuses placeholders). The database needs the
 #      pgvector extension available: the first migration runs
 #      CREATE EXTENSION IF NOT EXISTS vector.
 #   3. ECR repository `mapvot-api` in ap-southeast-1 (the workflow tries to
@@ -73,10 +72,8 @@ jobs:
       APP_PORT: "3000"
       NEWS_QUEUE: ${{ vars.MAPVOT_DEV_NEWS_QUEUE || 'dev-mapvot-news-ingestion' }}
       ENV_PARAM: /forhu-dev/mapvot-api/env
-      # Hand-written on the host (DATABASE_URL, REDIS_URL); read, never overwritten.
-      SHARED_ENV: /opt/forhu-dev/mapvot-api.env
-      # Generated each deploy: SHARED_ENV + the SSM parameter. What the containers get.
-      MERGED_ENV: /opt/forhu-dev/mapvot-api.merged.env
+      # Written each deploy from the SSM parameter. What the containers get.
+      MERGED_ENV: /opt/forhu-dev/mapvot-api.env
 
     permissions:
       id-token: write
@@ -87,8 +84,18 @@ jobs:
       - name: Preflight
         env:
           MAPVOT_WEBHOOK_SECRET: ${{ secrets.MAPVOT_WEBHOOK_SECRET }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
         run: |
           ok=1
+          if ! printf '%s' "${DATABASE_URL}" | grep -Eq '^postgres(ql)?://'; then
+            echo "::error::Secret DATABASE_URL (staging environment) is missing or not a postgresql:// URL. Set it to the mapvot dev database, e.g. postgresql://mapvot_dev:<password>@10.50.1.250:5432/mapvot_dev?schema=public"
+            ok=0
+          fi
+          if ! printf '%s' "${REDIS_URL}" | grep -Eq '^rediss?://'; then
+            echo "::error::Secret REDIS_URL (staging environment) is missing or not a redis:// URL. Set it to e.g. redis://redis:6379/<db-number not used by another project>"
+            ok=0
+          fi
           if ! printf '%s' "${HOST_PORT}" | grep -Eq '^[0-9]{4,5}$'; then
             echo "::error::Variable MAPVOT_DEV_HOST_PORT (staging environment) is not set to a port. Allocate one in /etc/caddy/sites/00-PORTS.md on the dev host first."
             ok=0
@@ -148,12 +155,14 @@ jobs:
           cache-to: type=gha,mode=max
           tags: ${{ steps.tag.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.tag }}
 
-      # This project's own settings only. DATABASE_URL and REDIS_URL come from
-      # the host's env file (SHARED_ENV) — do NOT set them here.
+      # All of this project's settings, including DATABASE_URL and REDIS_URL
+      # (GitHub secrets). Nothing on the host needs editing by hand.
       # Anything unset is omitted rather than written empty: an empty value
       # looks configured and silently disables whatever reads it.
       - name: Publish project env to Parameter Store
         env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
           MAPVOT_WEBHOOK_SECRET: ${{ secrets.MAPVOT_WEBHOOK_SECRET }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           CLUSTER_SIMILARITY_THRESHOLD: ${{ vars.CLUSTER_SIMILARITY_THRESHOLD }}
@@ -177,6 +186,8 @@ jobs:
           # `add` returns 0 on purpose — under `set -e` a bare
           # `[ -n "$x" ] && printf ...` aborts the step on the first empty value.
           add() { [ -n "${2:-}" ] && printf '%s=%s\n' "$1" "$2" >> env.tmp; return 0; }
+          add DATABASE_URL                 "${DATABASE_URL:-}"
+          add REDIS_URL                    "${REDIS_URL:-}"
           add MAPVOT_WEBHOOK_SECRET        "${MAPVOT_WEBHOOK_SECRET:-}"
           add OPENAI_API_KEY               "${OPENAI_API_KEY:-}"
           add CLUSTER_SIMILARITY_THRESHOLD "${CLUSTER_SIMILARITY_THRESHOLD:-}"
@@ -205,9 +216,7 @@ jobs:
 
           COMMANDS=(
             "set -euo pipefail"
-            "test -f ${{ env.SHARED_ENV }} || { echo 'missing ${{ env.SHARED_ENV }} (DATABASE_URL, REDIS_URL)'; exit 1; }"
-            "cat ${{ env.SHARED_ENV }} > ${{ env.MERGED_ENV }}"
-            "aws ssm get-parameter --name ${{ env.ENV_PARAM }} --with-decryption --region ${{ env.AWS_REGION }} --query Parameter.Value --output text >> ${{ env.MERGED_ENV }}"
+            "aws ssm get-parameter --name ${{ env.ENV_PARAM }} --with-decryption --region ${{ env.AWS_REGION }} --query Parameter.Value --output text > ${{ env.MERGED_ENV }}"
             "chmod 600 ${{ env.MERGED_ENV }}"
             "aws ecr get-login-password --region ${{ env.AWS_REGION }} | docker login --username AWS --password-stdin ${REGISTRY}"
             "docker container prune -f || true"
