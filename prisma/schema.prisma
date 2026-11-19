@@ -1,0 +1,81 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum CyclePhase {
+  SHOCK_0_6H
+  MATURITY_6_12H
+}
+
+enum NewsCategory {
+  Economic
+  Political
+  Social
+}
+
+/// A 12-hour news window. Exactly one row has isActive = true (enforced by a partial unique index).
+model Cycle {
+  id        String        @id @default(uuid())
+  startsAt  DateTime
+  endsAt    DateTime
+  phase     CyclePhase    @default(SHOCK_0_6H)
+  isActive  Boolean       @default(true)
+  createdAt DateTime      @default(now())
+  clusters  ClusterNode[]
+
+  @@index([isActive])
+}
+
+/// A story cluster: semantically similar articles within one cycle.
+model ClusterNode {
+  id             String                      @id @default(uuid())
+  cycleId        String
+  cycle          Cycle                       @relation(fields: [cycleId], references: [id], onDelete: Cascade)
+  l1Theme        String
+  l2Category     NewsCategory
+  aiSummary      String
+  city           String
+  countryCode    String                      @db.Char(2)
+  lat            Float
+  lng            Float
+  sentimentScore Float
+  articleCount   Int                         @default(1)
+  /// Cover image for the cluster: first article image seen.
+  imageUrl       String?
+  embedding      Unsupported("vector(1536)")
+  createdAt      DateTime                    @default(now())
+  updatedAt      DateTime                    @updatedAt
+  articles       ArticleLink[]
+
+  @@index([cycleId, articleCount(sort: Desc)])
+}
+
+model ArticleLink {
+  id               String       @id @default(uuid())
+  clusterId        String
+  cluster          ClusterNode  @relation(fields: [clusterId], references: [id], onDelete: Cascade)
+  title            String
+  summary          String
+  publisher        String
+  sourceUrl        String       @unique
+  imageUrl         String?
+  publishedAt      DateTime
+  city             String
+  countryCode      String       @db.Char(2)
+  lat              Float
+  lng              Float
+  initialSentiment Float
+  category         NewsCategory
+  similarity       Float?
+  batchId          String
+  sourceAgent      String
+  createdAt        DateTime     @default(now())
+
+  @@index([clusterId])
+}

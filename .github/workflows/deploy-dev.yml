@@ -1,0 +1,263 @@
+name: Deploy Dev
+
+# FORHU/mapvot-api → the shared dev host (ap-southeast-1).
+#
+# Same pattern as ilovelawyer-api's Deploy Dev: OIDC into AWS, native arm64
+# image to ECR, env file through SSM Parameter Store, deploy through SSM Run
+# Command. No SSH, no keys, nothing written to the runner's disk.
+#
+# Mapvot runs TWO containers from ONE image:
+#   mapvot-api-dev     the Express API (webhook + clusters), published on HOST_PORT
+#   mapvot-worker-dev  the SQS ingestion/clustering worker, no port
+#
+# BEFORE THE FIRST RUN  (none of this exists yet for mapvot)
+#   1. Host port: allocate one in /etc/caddy/sites/00-PORTS.md on the host and
+#      set variable MAPVOT_DEV_HOST_PORT in the `staging` environment. The deploy refuses to run
+#      without it rather than guessing a port another project owns.
+#   2. Host credentials file /opt/forhu-dev/credentials/mapvot.env with
+#      DATABASE_URL and REDIS_URL (like ilovelawyer.env). The database needs the
+#      pgvector extension available: the first migration runs
+#      CREATE EXTENSION IF NOT EXISTS vector.
+#   3. ECR repository `mapvot-api` in ap-southeast-1 (the workflow tries to
+#      create it if missing; that needs ecr:CreateRepository on the role).
+#   4. SQS queues in ap-southeast-1, dev- prefixed so the host's instance role
+#      can reach them and they can never be production's:
+#        dev-mapvot-news-ingestion-dlq
+#        dev-mapvot-news-ingestion   visibility 30s,
+#            redrive → dev-mapvot-news-ingestion-dlq, maxReceiveCount 3
+#   5. The forhu-deploy role must trust this repo (OIDC sub
+#      repo:FORHU/mapvot-api:*) and may need /forhu-dev/mapvot-api/* added to
+#      its ssm:PutParameter scope. Override the role with variable
+#      AWS_DEV_DEPLOY_ROLE_ARN if mapvot gets its own.
+#   6. `staging` environment in this repo (the one ilovelawyer's dev deploy
+#      uses), with secrets MAPVOT_WEBHOOK_SECRET and OPENAI_API_KEY, and
+#      optionally variable CLUSTER_SIMILARITY_THRESHOLD.
+#   7. A Caddy vhost on the host pointing a hostname at 127.0.0.1:<HOST_PORT>,
+#      so the Grok bot has a URL to POST to.
+
+on:
+  # Dev tracks main, same as ilovelawyer: otherwise dev silently falls behind.
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or SHA to deploy (blank = the branch you ran this from)"
+        required: false
+
+concurrency:
+  group: forhu-dev-mapvot
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and deploy (mapvot dev)
+    # Native arm64: the host is Graviton. An amd64 image pulls cleanly, then
+    # dies with "exec format error". Don't cross-build under QEMU.
+    runs-on: ubuntu-24.04-arm
+    environment: staging
+
+    # AWS settings come from the `staging` environment variables (fallbacks = the
+    # shared dev host's current values). Job-level, not workflow-level: a
+    # workflow-level env block cannot see environment variables.
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-southeast-1' }}
+      ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID || '617163942417' }}
+      INSTANCE_ID: ${{ vars.AWS_DEV_INSTANCE_ID || 'i-0f95a93145ea25e7a' }}
+      ECR_REPOSITORY: ${{ vars.MAPVOT_ECR_REPOSITORY || 'mapvot-api' }}
+      API_CONTAINER: mapvot-api-dev
+      WORKER_CONTAINER: mapvot-worker-dev
+      NETWORK: forhu-dev
+      HOST_PORT: ${{ vars.MAPVOT_DEV_HOST_PORT }}
+      APP_PORT: "3000"
+      NEWS_QUEUE: ${{ vars.MAPVOT_DEV_NEWS_QUEUE || 'dev-mapvot-news-ingestion' }}
+      ENV_PARAM: /forhu-dev/mapvot-api/env
+      SHARED_ENV: /opt/forhu-dev/credentials/mapvot.env
+      MERGED_ENV: /opt/forhu-dev/mapvot-api.env
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      # Fail before building anything if a first-run prerequisite is missing.
+      - name: Preflight
+        env:
+          MAPVOT_WEBHOOK_SECRET: ${{ secrets.MAPVOT_WEBHOOK_SECRET }}
+        run: |
+          ok=1
+          if ! printf '%s' "${HOST_PORT}" | grep -Eq '^[0-9]{4,5}$'; then
+            echo "::error::Variable MAPVOT_DEV_HOST_PORT (staging environment) is not set to a port. Allocate one in /etc/caddy/sites/00-PORTS.md on the dev host first."
+            ok=0
+          fi
+          if [ -z "${MAPVOT_WEBHOOK_SECRET}" ]; then
+            echo "::error::Secret MAPVOT_WEBHOOK_SECRET is missing from the 'staging' environment. Without it every webhook call returns 401."
+            ok=0
+          fi
+          [ "$ok" = 1 ] || { echo "Nothing was built or deployed."; exit 1; }
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref_name }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEV_DEPLOY_ROLE_ARN || format('arn:aws:iam::{0}:role/forhu-deploy', env.ACCOUNT_ID) }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve image tag
+        id: tag
+        run: |
+          # dev- prefix so a dev image can never be mistaken for, or overwrite,
+          # a production tag in the same ECR repository.
+          echo "tag=dev-$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "registry=${{ env.ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure ECR repository
+        run: |
+          aws ecr describe-repositories --repository-names "${{ env.ECR_REPOSITORY }}" \
+            --region "${{ env.AWS_REGION }}" > /dev/null 2>&1 && exit 0
+          echo "Creating ECR repository ${{ env.ECR_REPOSITORY }}"
+          aws ecr create-repository --repository-name "${{ env.ECR_REPOSITORY }}" \
+            --image-scanning-configuration scanOnPush=true \
+            --region "${{ env.AWS_REGION }}" > /dev/null \
+            || { echo "::error::ECR repository ${{ env.ECR_REPOSITORY }} does not exist and this role cannot create it. Create it once by hand."; exit 1; }
+
+      - name: Login to Amazon ECR
+        run: |
+          aws ecr get-login-password --region "${{ env.AWS_REGION }}" \
+            | docker login --username AWS --password-stdin "${{ steps.tag.outputs.registry }}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: linux/arm64
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          tags: ${{ steps.tag.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.tag }}
+
+      # This project's own settings only. DATABASE_URL and REDIS_URL come from
+      # the host's credentials file (SHARED_ENV) — do NOT set them here.
+      # Anything unset is omitted rather than written empty: an empty value
+      # looks configured and silently disables whatever reads it.
+      - name: Publish project env to Parameter Store
+        env:
+          MAPVOT_WEBHOOK_SECRET: ${{ secrets.MAPVOT_WEBHOOK_SECRET }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CLUSTER_SIMILARITY_THRESHOLD: ${{ vars.CLUSTER_SIMILARITY_THRESHOLD }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          # Real SQS, dev- prefixed: this host shares ap-southeast-1 with
+          # production, so an unprefixed name could be production's queue.
+          # No SQS_ENDPOINT (that is only for local ElasticMQ) and no AWS keys:
+          # the host's instance role grants dev-* queues, and an empty key pair
+          # makes the SDK skip its provider chain.
+          {
+            printf 'NODE_ENV=production\n'
+            printf 'PORT=%s\n' '${{ env.APP_PORT }}'
+            printf 'AWS_REGION=%s\n' '${{ env.AWS_REGION }}'
+            printf 'SQS_NEWS_QUEUE_URL=https://sqs.%s.amazonaws.com/%s/%s\n' \
+              '${{ env.AWS_REGION }}' '${{ env.ACCOUNT_ID }}' '${{ env.NEWS_QUEUE }}'
+          } > env.tmp
+
+          # `add` returns 0 on purpose — under `set -e` a bare
+          # `[ -n "$x" ] && printf ...` aborts the step on the first empty value.
+          add() { [ -n "${2:-}" ] && printf '%s=%s\n' "$1" "$2" >> env.tmp; return 0; }
+          add MAPVOT_WEBHOOK_SECRET        "${MAPVOT_WEBHOOK_SECRET:-}"
+          add OPENAI_API_KEY               "${OPENAI_API_KEY:-}"
+          add CLUSTER_SIMILARITY_THRESHOLD "${CLUSTER_SIMILARITY_THRESHOLD:-}"
+
+          case "${OPENAI_API_KEY:-}" in
+            sk-*) ;;
+            *) echo "::warning::OPENAI_API_KEY is not set or is a placeholder (not sk-...): the worker will cluster with the lexical fallback embeddings, not text-embedding-3-small." ;;
+          esac
+
+          aws ssm put-parameter \
+            --name "${{ env.ENV_PARAM }}" \
+            --type SecureString --overwrite \
+            --value "file://env.tmp" \
+            --region "${{ env.AWS_REGION }}" > /dev/null
+          rm -f env.tmp
+
+      - name: Deploy via SSM
+        id: send
+        env:
+          REGISTRY: ${{ steps.tag.outputs.registry }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          IMAGE="${REGISTRY}/${{ env.ECR_REPOSITORY }}:${TAG}"
+          RUN="docker run -d --restart unless-stopped --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }}"
+
+          COMMANDS=(
+            "set -euo pipefail"
+            "test -f ${{ env.SHARED_ENV }} || { echo 'missing ${{ env.SHARED_ENV }} (DATABASE_URL, REDIS_URL)'; exit 1; }"
+            "cat ${{ env.SHARED_ENV }} > ${{ env.MERGED_ENV }}"
+            "aws ssm get-parameter --name ${{ env.ENV_PARAM }} --with-decryption --region ${{ env.AWS_REGION }} --query Parameter.Value --output text >> ${{ env.MERGED_ENV }}"
+            "chmod 600 ${{ env.MERGED_ENV }}"
+            "aws ecr get-login-password --region ${{ env.AWS_REGION }} | docker login --username AWS --password-stdin ${REGISTRY}"
+            "docker container prune -f || true"
+            "docker image prune -af || true"
+            "docker pull --platform linux/arm64 ${IMAGE}"
+            # Migrate first: if it fails, the running containers are left alone.
+            "docker run --rm --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }} --entrypoint npx ${IMAGE} prisma migrate deploy"
+            "docker rm -f ${{ env.API_CONTAINER }} 2>/dev/null || true"
+            "${RUN} --name ${{ env.API_CONTAINER }} -p 127.0.0.1:${{ env.HOST_PORT }}:${{ env.APP_PORT }} ${IMAGE}"
+            "docker rm -f ${{ env.WORKER_CONTAINER }} 2>/dev/null || true"
+            "${RUN} --name ${{ env.WORKER_CONTAINER }} ${IMAGE} node dist/worker/ingestion.worker.js"
+            # Health check: a container that crash-loops still reports 'started'.
+            "for i in \$(seq 1 30); do curl -fsS -o /dev/null http://127.0.0.1:${{ env.HOST_PORT }}/api/v1 && break; sleep 2; done"
+            "curl -fsS -o /dev/null http://127.0.0.1:${{ env.HOST_PORT }}/api/v1 || { docker logs --tail 50 ${{ env.API_CONTAINER }}; echo 'API did not become healthy'; exit 1; }"
+            "sleep 5; [ \"\$(docker inspect -f '{{.State.Running}}' ${{ env.WORKER_CONTAINER }})\" = true ] || { docker logs --tail 50 ${{ env.WORKER_CONTAINER }}; echo 'worker is not running'; exit 1; }"
+            "docker logs --tail 5 ${{ env.WORKER_CONTAINER }}"
+            "echo deployed ${TAG}"
+          )
+
+          # jq builds the JSON, so a quote inside any command cannot break it.
+          PARAMS=$(printf '%s\n' "${COMMANDS[@]}" | jq -R . | jq -sc '{commands: .}')
+
+          CMD_ID=$(aws ssm send-command \
+            --region "${{ env.AWS_REGION }}" \
+            --instance-ids "${{ env.INSTANCE_ID }}" \
+            --document-name AWS-RunShellScript \
+            --comment "deploy mapvot dev ${TAG}" \
+            --timeout-seconds 900 \
+            --parameters "${PARAMS}" \
+            --query Command.CommandId --output text)
+
+          echo "command_id=$CMD_ID" >> "$GITHUB_OUTPUT"
+          echo "SSM command: $CMD_ID"
+
+      - name: Wait for the deploy
+        run: |
+          set -uo pipefail
+          STATUS=Pending
+          for _ in $(seq 1 90); do
+            STATUS=$(aws ssm get-command-invocation \
+              --region "${{ env.AWS_REGION }}" \
+              --command-id "${{ steps.send.outputs.command_id }}" \
+              --instance-id "${{ env.INSTANCE_ID }}" \
+              --query Status --output text 2>/dev/null || echo Pending)
+            echo "status: $STATUS"
+            case "$STATUS" in Success|Failed|Cancelled|TimedOut) break ;; esac
+            sleep 10
+          done
+
+          aws ssm get-command-invocation \
+            --region "${{ env.AWS_REGION }}" \
+            --command-id "${{ steps.send.outputs.command_id }}" \
+            --instance-id "${{ env.INSTANCE_ID }}" \
+            --query '[StandardOutputContent,StandardErrorContent]' --output text
+
+          [ "$STATUS" = "Success" ] || { echo "::error::deploy $STATUS"; exit 1; }
