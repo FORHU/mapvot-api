@@ -14,8 +14,9 @@ name: Deploy Dev
 #   1. Host port: allocate one in /etc/caddy/sites/00-PORTS.md on the host and
 #      set variable MAPVOT_DEV_HOST_PORT in the `staging` environment. The deploy refuses to run
 #      without it rather than guessing a port another project owns.
-#   2. Host credentials file /opt/forhu-dev/credentials/mapvot.env with
-#      DATABASE_URL and REDIS_URL (like ilovelawyer.env). The database needs the
+#   2. Host env file /opt/forhu-dev/mapvot-api.env (hand-written, chmod 600) with
+#      DATABASE_URL and REDIS_URL, like the other <project>-api.env files there.
+#      The deploy only reads it; it never overwrites it. The database needs the
 #      pgvector extension available: the first migration runs
 #      CREATE EXTENSION IF NOT EXISTS vector.
 #   3. ECR repository `mapvot-api` in ap-southeast-1 (the workflow tries to
@@ -72,8 +73,10 @@ jobs:
       APP_PORT: "3000"
       NEWS_QUEUE: ${{ vars.MAPVOT_DEV_NEWS_QUEUE || 'dev-mapvot-news-ingestion' }}
       ENV_PARAM: /forhu-dev/mapvot-api/env
-      SHARED_ENV: /opt/forhu-dev/credentials/mapvot.env
-      MERGED_ENV: /opt/forhu-dev/mapvot-api.env
+      # Hand-written on the host (DATABASE_URL, REDIS_URL); read, never overwritten.
+      SHARED_ENV: /opt/forhu-dev/mapvot-api.env
+      # Generated each deploy: SHARED_ENV + the SSM parameter. What the containers get.
+      MERGED_ENV: /opt/forhu-dev/mapvot-api.merged.env
 
     permissions:
       id-token: write
@@ -146,7 +149,7 @@ jobs:
           tags: ${{ steps.tag.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.tag }}
 
       # This project's own settings only. DATABASE_URL and REDIS_URL come from
-      # the host's credentials file (SHARED_ENV) — do NOT set them here.
+      # the host's env file (SHARED_ENV) — do NOT set them here.
       # Anything unset is omitted rather than written empty: an empty value
       # looks configured and silently disables whatever reads it.
       - name: Publish project env to Parameter Store
