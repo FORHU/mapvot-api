@@ -1,6 +1,7 @@
 import express from "express";
 import webhooksRouter from "./webhooks.route";
 import clustersRouter from "./clusters.route";
+import voicesRouter from "./voices.route";
 
 const router = express.Router();
 
@@ -12,5 +13,6 @@ router.get("/v1", (_, res) => {
 
 router.use("/webhooks", webhooksRouter);
 router.use("/clusters", clustersRouter);
+router.use("/voices", voicesRouter);
 
 export default router;

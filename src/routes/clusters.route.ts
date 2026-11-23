@@ -6,6 +6,8 @@ import { getOrRotateActiveCycle } from "../lib/cycle";
 import { getRatingSummaries } from "../lib/ratings";
 import { RATER_HEADER, hashRater, raterIdSchema, ratingSchema } from "../lib/ratings.schema";
 import { clientIp } from "../middleware/trusted-app";
+import { saveVoice } from "../lib/voices";
+import { MAX_AUDIO_BYTES, looksLikeAudio, voiceUploadSchema } from "../lib/voices.schema";
 
 const router = express.Router();
 
@@ -82,6 +84,62 @@ router.post("/:id/ratings", ratingLimiter, async (req: Request, res: Response) =
     return res.status(201).json({ clusterId, picks, ratings: summary });
   } catch (err) {
     console.error(`[ratings] cluster ${clusterId} error`, err);
+    return res.status(500).json({ error: "internal_error" });
+  }
+});
+
+// Clips are public and anonymous: keep uploads per user low.
+const voiceLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 6,
+  keyGenerator: clientIp,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+/**
+ * POST /api/clusters/:id/voices — publish a 20-second voice reaction to a story.
+ * JSON body (audio as base64), header x-mapvot-rater. Anyone can list and play it for
+ * 30 minutes via GET /api/voices; then Redis deletes it.
+ */
+router.post("/:id/voices", voiceLimiter, async (req: Request, res: Response) => {
+  const rater = raterIdSchema.safeParse(req.header(RATER_HEADER));
+  if (!rater.success) return res.status(400).json({ error: "missing_rater" });
+
+  const parsed = voiceUploadSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "invalid_payload", issues: z.treeifyError(parsed.error) });
+  }
+  const v = parsed.data;
+  const audio = Buffer.from(v.audio_base64, "base64");
+  if (audio.length > MAX_AUDIO_BYTES) return res.status(413).json({ error: "too_large" });
+  if (!looksLikeAudio(audio, v.mime)) return res.status(400).json({ error: "not_audio" });
+
+  const clusterId = req.params.id;
+  try {
+    const [cycle, cluster] = await Promise.all([
+      getOrRotateActiveCycle(),
+      prisma.clusterNode.findUnique({ where: { id: clusterId }, select: { cycleId: true } }),
+    ]);
+    if (!cluster) return res.status(404).json({ error: "not_found" });
+    if (cluster.cycleId !== cycle.id) return res.status(409).json({ error: "cycle_closed" });
+
+    const voice = await saveVoice(
+      {
+        clusterId,
+        cycleId: cycle.id,
+        countryCode: v.country_code,
+        emotion: v.emotion,
+        picks: v.picks ?? [],
+        durationMs: v.duration_ms,
+        mime: v.mime,
+        raterHash: hashRater(rater.data),
+      },
+      audio,
+    );
+    return res.status(201).json({ voice });
+  } catch (err) {
+    console.error(`[voices] upload for cluster ${clusterId} error`, err);
     return res.status(500).json({ error: "internal_error" });
   }
 });

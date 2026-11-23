@@ -1,0 +1,40 @@
+import { z } from "zod";
+import { INDICATORS } from "./ratings.schema";
+
+/** Clips are public for 30 minutes, then Redis deletes them. */
+export const VOICE_TTL_SECONDS = 30 * 60;
+/** 20 s of Opus/AAC is ~50-200 KB; this leaves headroom without inviting big uploads. */
+export const MAX_AUDIO_BYTES = 400_000;
+export const MAX_DURATION_MS = 21_000;
+
+export const EMOTIONS = ["Angry", "Frustrated", "Worried", "Hopeful", "Relieved"] as const;
+export const AUDIO_MIMES = ["audio/webm", "audio/ogg", "audio/mp4"] as const;
+export type AudioMime = (typeof AUDIO_MIMES)[number];
+
+/** Body of POST /api/clusters/:id/voices (JSON, audio as base64). */
+export const voiceUploadSchema = z.object({
+  /** MediaRecorder's mimeType, e.g. "audio/webm;codecs=opus". Parameters are dropped. */
+  mime: z
+    .string()
+    .max(100)
+    .transform((m) => m.split(";")[0].trim().toLowerCase())
+    .pipe(z.enum(AUDIO_MIMES)),
+  audio_base64: z.base64().max(Math.ceil(MAX_AUDIO_BYTES / 3) * 4),
+  duration_ms: z.number().int().min(500).max(MAX_DURATION_MS),
+  emotion: z.enum(EMOTIONS),
+  country_code: z.string().trim().length(2).toUpperCase(),
+  picks: z.array(z.enum(INDICATORS)).length(2).optional(),
+});
+
+/** Checks the file really is the container it claims to be (by magic bytes), not just its label. */
+export function looksLikeAudio(buf: Buffer, mime: AudioMime): boolean {
+  if (buf.length < 12) return false;
+  switch (mime) {
+    case "audio/webm":
+      return buf.readUInt32BE(0) === 0x1a45dfa3; // EBML header
+    case "audio/ogg":
+      return buf.toString("latin1", 0, 4) === "OggS";
+    case "audio/mp4":
+      return buf.toString("latin1", 4, 8) === "ftyp";
+  }
+}
