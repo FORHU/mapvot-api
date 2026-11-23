@@ -52,8 +52,35 @@ model ClusterNode {
   createdAt      DateTime                    @default(now())
   updatedAt      DateTime                    @updatedAt
   articles       ArticleLink[]
+  ratings        StoryRating[]
 
   @@index([cycleId, articleCount(sort: Desc)])
+}
+
+/// The six reader indicators. Each rating picks exactly two.
+enum RatingIndicator {
+  mis
+  bias
+  lie
+  trust
+  acc
+  rec
+}
+
+/// One anonymous reader's rating of a story. Rating again replaces the earlier picks.
+model StoryRating {
+  id           String            @id @default(uuid())
+  clusterId    String
+  cluster      ClusterNode       @relation(fields: [clusterId], references: [id], onDelete: Cascade)
+  /// SHA-256 of the reader's random browser id (salted with RATER_HASH_SECRET); never the raw id.
+  raterHash    String            @db.Char(64)
+  picks        RatingIndicator[]
+  /// Required when picks include "lie": the reader's source for calling it a fabrication.
+  lieSourceUrl String?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  @@unique([clusterId, raterHash])
 }
 
 model ArticleLink {

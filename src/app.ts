@@ -7,6 +7,7 @@ import router from "./routes";
 import { isDev } from "./config";
 import setup from "./setup";
 import cors from "cors";
+import { isTrustedApp } from "./middleware/trusted-app";
 import { createServer } from "http";
 import { Server } from "socket.io";
 
@@ -27,6 +28,8 @@ app.use(express.json({ limit: "1mb" }));
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 100, // limit each IP to 100 requests per windowMs
+  // mapvot-app's server proxies every user through one IP; its routes limit per real user instead.
+  skip: isTrustedApp,
 });
 
 if (!isDev) app.use(limiter);
