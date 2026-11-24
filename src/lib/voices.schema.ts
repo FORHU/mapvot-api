@@ -5,7 +5,9 @@ import { INDICATORS } from "./ratings.schema";
 export const VOICE_TTL_SECONDS = 30 * 60;
 /** 20 s of Opus/AAC is ~50-200 KB; this leaves headroom without inviting big uploads. */
 export const MAX_AUDIO_BYTES = 400_000;
-export const MAX_DURATION_MS = 21_000;
+/** Base64 length of MAX_AUDIO_BYTES: anything longer decodes to more than the limit. */
+export const MAX_AUDIO_BASE64 = Math.ceil(MAX_AUDIO_BYTES / 3) * 4;
+export const MAX_DURATION_MS = 20_000;
 
 export const EMOTIONS = ["Angry", "Frustrated", "Worried", "Hopeful", "Relieved"] as const;
 export const AUDIO_MIMES = ["audio/webm", "audio/ogg", "audio/mp4"] as const;
@@ -19,8 +21,9 @@ export const voiceUploadSchema = z.object({
     .max(100)
     .transform((m) => m.split(";")[0].trim().toLowerCase())
     .pipe(z.enum(AUDIO_MIMES)),
-  audio_base64: z.base64().max(Math.ceil(MAX_AUDIO_BYTES / 3) * 4),
-  duration_ms: z.number().int().min(500).max(MAX_DURATION_MS),
+  // Size is checked in the route, so an oversized clip gets a clear `too_large` error.
+  audio_base64: z.base64().min(1),
+  duration_ms: z.number().int().min(500),
   emotion: z.enum(EMOTIONS),
   country_code: z.string().trim().length(2).toUpperCase(),
   picks: z.array(z.enum(INDICATORS)).length(2).optional(),

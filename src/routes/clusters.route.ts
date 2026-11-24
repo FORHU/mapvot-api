@@ -6,8 +6,8 @@ import { getOrRotateActiveCycle } from "../lib/cycle";
 import { getRatingSummaries } from "../lib/ratings";
 import { RATER_HEADER, hashRater, raterIdSchema, ratingSchema } from "../lib/ratings.schema";
 import { clientIp } from "../middleware/trusted-app";
-import { saveVoice } from "../lib/voices";
-import { MAX_AUDIO_BYTES, looksLikeAudio, voiceUploadSchema } from "../lib/voices.schema";
+import { listStoryVoices, saveVoice } from "../lib/voices";
+import { MAX_AUDIO_BASE64, MAX_AUDIO_BYTES, MAX_DURATION_MS, looksLikeAudio, voiceUploadSchema } from "../lib/voices.schema";
 
 const router = express.Router();
 
@@ -97,10 +97,45 @@ const voiceLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+/** The story and the active cycle, or the 404 / 409 to send instead. */
+async function liveStory(clusterId: string, res: Response) {
+  const [cycle, cluster] = await Promise.all([
+    getOrRotateActiveCycle(),
+    prisma.clusterNode.findUnique({ where: { id: clusterId }, select: { cycleId: true } }),
+  ]);
+  if (!cluster) {
+    res.status(404).json({ error: "not_found" });
+    return null;
+  }
+  if (cluster.cycleId !== cycle.id) {
+    res.status(409).json({ error: "cycle_closed" });
+    return null;
+  }
+  return cycle;
+}
+
 /**
- * POST /api/clusters/:id/voices — publish a 20-second voice reaction to a story.
+ * GET /api/clusters/:id/voices — the story's live clips (under 30 minutes old), newest first.
+ * Public, no login. Play each one at GET /api/voices/:voiceId/audio.
+ */
+router.get("/:id/voices", async (req: Request, res: Response) => {
+  const clusterId = req.params.id;
+  try {
+    const cycle = await liveStory(clusterId, res);
+    if (!cycle) return;
+    const voices = await listStoryVoices(clusterId, cycle.id);
+    res.set("Cache-Control", "no-store");
+    return res.json({ clusterId, cycleId: cycle.id, count: voices.length, voices });
+  } catch (err) {
+    console.error(`[voices] list for cluster ${clusterId} error`, err);
+    return res.status(500).json({ error: "internal_error" });
+  }
+});
+
+/**
+ * POST /api/clusters/:id/voices — publish a voice reaction (max 20 s, max 400 KB) to a story.
  * JSON body (audio as base64), header x-mapvot-rater. Anyone can list and play it for
- * 30 minutes via GET /api/voices; then Redis deletes it.
+ * 30 minutes; then Redis deletes it, and it goes sooner if the cycle ends.
  */
 router.post("/:id/voices", voiceLimiter, async (req: Request, res: Response) => {
   const rater = raterIdSchema.safeParse(req.header(RATER_HEADER));
@@ -111,18 +146,16 @@ router.post("/:id/voices", voiceLimiter, async (req: Request, res: Response) => 
     return res.status(400).json({ error: "invalid_payload", issues: z.treeifyError(parsed.error) });
   }
   const v = parsed.data;
+  if (v.duration_ms > MAX_DURATION_MS) return res.status(400).json({ error: "too_long", max_ms: MAX_DURATION_MS });
+  if (v.audio_base64.length > MAX_AUDIO_BASE64) return res.status(400).json({ error: "too_large", max_bytes: MAX_AUDIO_BYTES });
   const audio = Buffer.from(v.audio_base64, "base64");
-  if (audio.length > MAX_AUDIO_BYTES) return res.status(413).json({ error: "too_large" });
+  if (audio.length > MAX_AUDIO_BYTES) return res.status(400).json({ error: "too_large", max_bytes: MAX_AUDIO_BYTES });
   if (!looksLikeAudio(audio, v.mime)) return res.status(400).json({ error: "not_audio" });
 
   const clusterId = req.params.id;
   try {
-    const [cycle, cluster] = await Promise.all([
-      getOrRotateActiveCycle(),
-      prisma.clusterNode.findUnique({ where: { id: clusterId }, select: { cycleId: true } }),
-    ]);
-    if (!cluster) return res.status(404).json({ error: "not_found" });
-    if (cluster.cycleId !== cycle.id) return res.status(409).json({ error: "cycle_closed" });
+    const cycle = await liveStory(clusterId, res);
+    if (!cycle) return;
 
     const voice = await saveVoice(
       {

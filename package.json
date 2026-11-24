@@ -18,7 +18,8 @@
     "test:cycle": "NODE_ENV=development NODE_OPTIONS=\"--import tsx\" mocha test/cycle.spec.ts",
     "test:webhook": "tsx scripts/test-webhook.ts",
     "test:ratings": "NODE_ENV=development NODE_OPTIONS=\"--import tsx\" mocha test/ratings.spec.ts",
-    "start:worker": "node ./dist/worker/ingestion.worker.js"
+    "start:worker": "node ./dist/worker/ingestion.worker.js",
+    "test:voices": "NODE_ENV=development NODE_OPTIONS=\"--import tsx\" mocha test/voices.spec.ts"
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "^3.1169.0",
