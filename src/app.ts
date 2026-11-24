@@ -41,6 +41,17 @@ app.disable("x-powered-by");
 // Use router for routing
 app.use("/api", router);
 
+// Bodies over the JSON limit fail in express.json() before any route runs. Answer in JSON;
+// a voice upload that big is just an oversized clip (400), like any other over the limit.
+app.use((err: { type?: string }, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err?.type === "entity.too.large") {
+    const voice = req.method === "POST" && /\/api\/clusters\/[^/]+\/voices\/?$/.test(req.path);
+    return res.status(voice ? 400 : 413).json({ error: "too_large" });
+  }
+  if (err?.type === "entity.parse.failed") return res.status(400).json({ error: "invalid_json" });
+  return next(err);
+});
+
 const server = createServer(app);
 
 export const io = new Server(server, {
