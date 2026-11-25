@@ -7,7 +7,10 @@ import { getRatingSummaries } from "../lib/ratings";
 import { RATER_HEADER, hashRater, raterIdSchema, ratingSchema } from "../lib/ratings.schema";
 import { clientIp } from "../middleware/trusted-app";
 import { listStoryVoices, saveVoice } from "../lib/voices";
-import { MAX_AUDIO_BASE64, MAX_AUDIO_BYTES, MAX_DURATION_MS, looksLikeAudio, voiceUploadSchema } from "../lib/voices.schema";
+import { parseVoiceUpload } from "../lib/voices.schema";
+import { liveStory } from "../lib/live-story";
+import { addLink, getStoryHistory, listLinks } from "../lib/links";
+import { linkCreateSchema, normalizeUrl } from "../lib/links.schema";
 
 const router = express.Router();
 
@@ -22,7 +25,12 @@ router.get("/", async (req: Request, res: Response) => {
       take: limit,
       include: { articles: { orderBy: { publishedAt: "desc" } } },
     });
-    const ratings = await getRatingSummaries(clusters.map((c) => c.id));
+    const ids = clusters.map((c) => c.id);
+    const [ratings, linkCounts] = await Promise.all([
+      getRatingSummaries(ids),
+      prisma.sourceLink.groupBy({ by: ["clusterId"], where: { clusterId: { in: ids } }, _count: { _all: true } }),
+    ]);
+    const links = new Map(linkCounts.map((l) => [l.clusterId, l._count._all]));
     return res.json({
       cycle: {
         id: cycle.id,
@@ -31,7 +39,7 @@ router.get("/", async (req: Request, res: Response) => {
         endsAt: cycle.endsAt,
       },
       count: clusters.length,
-      clusters: clusters.map((c) => ({ ...c, ratings: ratings.get(c.id) })),
+      clusters: clusters.map((c) => ({ ...c, ratings: ratings.get(c.id), linkCount: links.get(c.id) ?? 0 })),
     });
   } catch (err) {
     console.error("[clusters] error", err);
@@ -97,23 +105,6 @@ const voiceLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-/** The story and the active cycle, or the 404 / 409 to send instead. */
-async function liveStory(clusterId: string, res: Response) {
-  const [cycle, cluster] = await Promise.all([
-    getOrRotateActiveCycle(),
-    prisma.clusterNode.findUnique({ where: { id: clusterId }, select: { cycleId: true } }),
-  ]);
-  if (!cluster) {
-    res.status(404).json({ error: "not_found" });
-    return null;
-  }
-  if (cluster.cycleId !== cycle.id) {
-    res.status(409).json({ error: "cycle_closed" });
-    return null;
-  }
-  return cycle;
-}
-
 /**
  * GET /api/clusters/:id/voices — the story's live clips (under 30 minutes old), newest first.
  * Public, no login. Play each one at GET /api/voices/:voiceId/audio.
@@ -141,16 +132,9 @@ router.post("/:id/voices", voiceLimiter, async (req: Request, res: Response) => 
   const rater = raterIdSchema.safeParse(req.header(RATER_HEADER));
   if (!rater.success) return res.status(400).json({ error: "missing_rater" });
 
-  const parsed = voiceUploadSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: "invalid_payload", issues: z.treeifyError(parsed.error) });
-  }
-  const v = parsed.data;
-  if (v.duration_ms > MAX_DURATION_MS) return res.status(400).json({ error: "too_long", max_ms: MAX_DURATION_MS });
-  if (v.audio_base64.length > MAX_AUDIO_BASE64) return res.status(400).json({ error: "too_large", max_bytes: MAX_AUDIO_BYTES });
-  const audio = Buffer.from(v.audio_base64, "base64");
-  if (audio.length > MAX_AUDIO_BYTES) return res.status(400).json({ error: "too_large", max_bytes: MAX_AUDIO_BYTES });
-  if (!looksLikeAudio(audio, v.mime)) return res.status(400).json({ error: "not_audio" });
+  const upload = parseVoiceUpload(req.body);
+  if (!upload.ok) return res.status(400).json(upload.error);
+  const { v, audio } = upload;
 
   const clusterId = req.params.id;
   try {
@@ -160,6 +144,7 @@ router.post("/:id/voices", voiceLimiter, async (req: Request, res: Response) => 
     const voice = await saveVoice(
       {
         clusterId,
+        linkId: null,
         cycleId: cycle.id,
         countryCode: v.country_code,
         emotion: v.emotion,
@@ -173,6 +158,104 @@ router.post("/:id/voices", voiceLimiter, async (req: Request, res: Response) => 
     return res.status(201).json({ voice });
   } catch (err) {
     console.error(`[voices] upload for cluster ${clusterId} error`, err);
+    return res.status(500).json({ error: "internal_error" });
+  }
+});
+
+// Adding a link is cheap to repeat; this caps a user flooding one map.
+const linkLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 40,
+  keyGenerator: clientIp,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+/** The reader's hashed id when the request carries a valid one (it's optional on reads). */
+const optionalRater = (req: Request) => {
+  const r = raterIdSchema.safeParse(req.header(RATER_HEADER));
+  return r.success ? hashRater(r.data) : undefined;
+};
+
+/**
+ * GET /api/clusters/:id/links — the story's whole mind map, flat (parentId builds the tree),
+ * most-added first. With x-mapvot-rater, each link also says whether this reader added or marked it.
+ */
+router.get("/:id/links", async (req: Request, res: Response) => {
+  const clusterId = req.params.id;
+  try {
+    const exists = await prisma.clusterNode.findUnique({ where: { id: clusterId }, select: { id: true } });
+    if (!exists) return res.status(404).json({ error: "not_found" });
+    const links = await listLinks(clusterId, optionalRater(req));
+    res.set("Cache-Control", "no-store");
+    return res.json({ clusterId, count: links.length, links });
+  } catch (err) {
+    console.error(`[links] list for cluster ${clusterId} error`, err);
+    return res.status(500).json({ error: "internal_error" });
+  }
+});
+
+/**
+ * POST /api/clusters/:id/links — add a source against or in support of the headline
+ * (no parent_id) or of one of its links. Re-linking the same source adds +1 (once per reader).
+ * 201 when the link is new, 200 when it already existed.
+ */
+router.post("/:id/links", linkLimiter, async (req: Request, res: Response) => {
+  const rater = raterIdSchema.safeParse(req.header(RATER_HEADER));
+  if (!rater.success) return res.status(400).json({ error: "missing_rater" });
+
+  const parsed = linkCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "invalid_payload", issues: z.treeifyError(parsed.error) });
+  }
+  const norm = normalizeUrl(parsed.data.url);
+  if (!norm) return res.status(400).json({ error: "invalid_url" });
+
+  const clusterId = req.params.id;
+  try {
+    const cycle = await liveStory(clusterId, res);
+    if (!cycle) return;
+    const result = await addLink(
+      {
+        clusterId,
+        parentId: parsed.data.parent_id ?? null,
+        stance: parsed.data.stance,
+        url: norm.url,
+        host: norm.host,
+        title: parsed.data.title ?? null,
+      },
+      hashRater(rater.data),
+    );
+    switch (result.kind) {
+      case "parent_not_found":
+        return res.status(404).json({ error: "parent_not_found" });
+      case "too_deep":
+        return res.status(422).json({ error: "too_deep" });
+      case "story_full":
+        return res.status(422).json({ error: "story_full" });
+      case "ok":
+        return res.status(result.created ? 201 : 200).json({ link: result.link, created: result.created });
+    }
+  } catch (err) {
+    console.error(`[links] add to cluster ${clusterId} error`, err);
+    return res.status(500).json({ error: "internal_error" });
+  }
+});
+
+/**
+ * GET /api/clusters/:id/history?days=30 — the issue's mood per day while it keeps recurring
+ * across cycles (open / high / low / close sentiment, like a stock chart) and its link marks.
+ * Works for stories from ended cycles too.
+ */
+router.get("/:id/history", async (req: Request, res: Response) => {
+  const days = Math.min(Math.max(Number(req.query.days) || 30, 1), 90);
+  const clusterId = req.params.id;
+  try {
+    const history = await getStoryHistory(clusterId, days);
+    if (!history) return res.status(404).json({ error: "not_found" });
+    return res.json({ clusterId, days, history });
+  } catch (err) {
+    console.error(`[history] cluster ${clusterId} error`, err);
     return res.status(500).json({ error: "internal_error" });
   }
 });

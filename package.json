@@ -20,7 +20,8 @@
     "test:ratings": "NODE_ENV=development NODE_OPTIONS=\"--import tsx\" mocha test/ratings.spec.ts",
     "start:worker": "node ./dist/worker/ingestion.worker.js",
     "test:images": "NODE_ENV=development NODE_OPTIONS=\"--import tsx\" mocha test/image-check.spec.ts",
-    "test:voices":"NODE_ENV=development NODE_OPTIONS=\"--import tsx\" mocha test/voices.spec.ts"
+    "test:voices":"NODE_ENV=development NODE_OPTIONS=\"--import tsx\" mocha test/voices.spec.ts",
+    "test:links": "NODE_ENV=development NODE_OPTIONS=\"--import tsx\" mocha test/links.spec.ts"
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "^3.1169.0",

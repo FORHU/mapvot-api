@@ -53,6 +53,7 @@ model ClusterNode {
   updatedAt      DateTime                    @updatedAt
   articles       ArticleLink[]
   ratings        StoryRating[]
+  links          SourceLink[]
 
   @@index([cycleId, articleCount(sort: Desc)])
 }
@@ -81,6 +82,63 @@ model StoryRating {
   updatedAt    DateTime          @updatedAt
 
   @@unique([clusterId, raterHash])
+}
+
+/// Which side of its parent a reader-added link argues.
+enum LinkStance {
+  against
+  support
+}
+
+/// A reader-added source in a story's mind map. Its parent is the headline (parentId null)
+/// or another link. The same URL on the same parent and side is one link; each reader who
+/// adds it again counts +1 (LinkAdd). Votes and voices attach to links, never to headlines.
+model SourceLink {
+  id        String      @id @default(uuid())
+  clusterId String
+  cluster   ClusterNode @relation(fields: [clusterId], references: [id], onDelete: Cascade)
+  parentId  String?
+  parent    SourceLink? @relation("LinkTree", fields: [parentId], references: [id], onDelete: Cascade)
+  children  SourceLink[] @relation("LinkTree")
+  stance    LinkStance
+  /// Normalised URL (https, lowercase host, no fragment or tracking params).
+  url       String
+  /// Hostname without "www.", shown as the publisher.
+  host      String
+  title     String?
+  createdAt DateTime    @default(now())
+  adds      LinkAdd[]
+  marks     LinkMark[]
+
+  // Hand-written in the migration: UNIQUE NULLS NOT DISTINCT ("clusterId", "parentId", stance, url).
+  @@index([clusterId])
+  @@index([parentId])
+}
+
+/// One reader adding (or re-adding) a link. A link's weight is its number of adds.
+model LinkAdd {
+  linkId    String
+  link      SourceLink @relation(fields: [linkId], references: [id], onDelete: Cascade)
+  raterHash String     @db.Char(64)
+  createdAt DateTime   @default(now())
+
+  @@id([linkId, raterHash])
+}
+
+/// One reader's single mark on a link. Marking again replaces it.
+model LinkMark {
+  id           String          @id @default(uuid())
+  linkId       String
+  link         SourceLink      @relation(fields: [linkId], references: [id], onDelete: Cascade)
+  raterHash    String          @db.Char(64)
+  mark         RatingIndicator
+  /// Required for a "lie" mark: the reader's source for calling it a fabrication.
+  lieSourceUrl String?
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+
+  @@unique([linkId, raterHash])
+  @@index([linkId])
 }
 
 model ArticleLink {
