@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 import { prisma } from "./db";
 import { getOrRotateActiveCycle } from "./cycle";
 import { embedText, toVectorLiteral } from "./embeddings";
+import { isImageReachable, toHttpsImageUrl } from "./image-check";
 import type { QueuedArticle } from "./news.schema";
 
 export const SIMILARITY_THRESHOLD = Number(process.env.CLUSTER_SIMILARITY_THRESHOLD ?? 0.82);
@@ -23,15 +24,23 @@ export async function ingestArticle(article: QueuedArticle): Promise<ClusterOutc
   });
   if (existing) return { kind: "already_ingested", clusterId: existing.clusterId };
 
-  const cycle = await getOrRotateActiveCycle();
-  const vector = toVectorLiteral(await embedText(`${article.title}. ${article.summary}`));
+  // The image check runs alongside embedding (not inside the transaction), so it adds
+  // little or no time to ingestion. A broken image is stored as null, which lets the
+  // next article in the story supply the cover via COALESCE below.
+  const candidateImage = toHttpsImageUrl(article.image_url);
+  const [cycle, embedding, imageUrl] = await Promise.all([
+    getOrRotateActiveCycle(),
+    embedText(`${article.title}. ${article.summary}`),
+    candidateImage ? isImageReachable(candidateImage).then((ok) => (ok ? candidateImage : null)) : null,
+  ]);
+  const vector = toVectorLiteral(embedding);
 
   const articleData = {
     title: article.title,
     summary: article.summary,
     publisher: article.publisher,
     sourceUrl: article.source_url,
-    imageUrl: article.image_url ?? null,
+    imageUrl,
     publishedAt: new Date(article.published_at),
     city: article.location.city,
     countryCode: article.location.country_code,
