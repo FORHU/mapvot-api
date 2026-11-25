@@ -9,11 +9,13 @@ import { VOICE_TTL_SECONDS, type AudioMime } from "./voices.schema";
  *   mapvot:voice:<id>:meta           JSON metadata (StoredVoice)
  *   mapvot:voices                    sorted set of every id, scored by expiry (ms)
  *   mapvot:voices:story:<clusterId>  sorted set of one story's ids, scored by expiry (ms)
+ *   mapvot:voices:link:<linkId>      sorted set of one link's ids, scored by expiry (ms)
  * Nothing is written to Postgres or disk, so "deleted after 30 minutes" holds by construction.
  * When the cycle ends, sweepVoices() deletes the old cycle's clips straight away.
  */
 const INDEX = "mapvot:voices";
 const storyIndex = (clusterId: string) => `mapvot:voices:story:${clusterId}`;
+const linkIndex = (linkId: string) => `mapvot:voices:link:${linkId}`;
 const audioKey = (id: string) => `mapvot:voice:${id}:audio`;
 const metaKey = (id: string) => `mapvot:voice:${id}:meta`;
 const LIST_LIMIT = 300;
@@ -21,6 +23,8 @@ const LIST_LIMIT = 300;
 export interface PublicVoice {
   id: string;
   clusterId: string;
+  /** The link the clip speaks to (MapVot v2), or null for a clip on the whole story. */
+  linkId: string | null;
   cycleId: string;
   countryCode: string;
   emotion: string;
@@ -40,7 +44,7 @@ export async function saveVoice(v: Omit<StoredVoice, "id" | "createdAt" | "expir
   const now = Date.now();
   const stored: StoredVoice = { ...v, id: randomUUID(), createdAt: now, expiresAt: now + VOICE_TTL_SECONDS * 1000 };
   const story = storyIndex(stored.clusterId);
-  await redis
+  const tx = redis
     .multi()
     .set(audioKey(stored.id), audio, "EX", VOICE_TTL_SECONDS)
     .set(metaKey(stored.id), JSON.stringify(stored), "EX", VOICE_TTL_SECONDS)
@@ -49,8 +53,12 @@ export async function saveVoice(v: Omit<StoredVoice, "id" | "createdAt" | "expir
     .zadd(story, stored.expiresAt, stored.id)
     .zremrangebyscore(story, "-inf", now)
     // The story's index outlives its newest clip by a minute, then goes too.
-    .pexpireat(story, stored.expiresAt + 60_000)
-    .exec();
+    .pexpireat(story, stored.expiresAt + 60_000);
+  if (stored.linkId) {
+    const link = linkIndex(stored.linkId);
+    tx.zadd(link, stored.expiresAt, stored.id).zremrangebyscore(link, "-inf", now).pexpireat(link, stored.expiresAt + 60_000);
+  }
+  await tx.exec();
   return toPublic(stored);
 }
 
@@ -85,6 +93,15 @@ export async function listStoryVoices(clusterId: string, cycleId: string): Promi
   return load(ids, cycleId);
 }
 
+/** One link's live clips, newest first. */
+export async function listLinkVoices(linkId: string, cycleId: string): Promise<PublicVoice[]> {
+  const now = Date.now();
+  const link = linkIndex(linkId);
+  await redis.zremrangebyscore(link, "-inf", now);
+  const ids = await redis.zrevrangebyscore(link, "+inf", now, "LIMIT", 0, LIST_LIMIT);
+  return load(ids, cycleId);
+}
+
 /** The clip's bytes and type, or null once it has expired or been swept. */
 export async function getVoiceAudio(id: string): Promise<{ audio: Buffer; mime: AudioMime } | null> {
   const [audio, meta] = await Promise.all([redis.getBuffer(audioKey(id)), redis.get(metaKey(id))]);
@@ -108,6 +125,7 @@ export async function sweepVoices(activeCycleId: string): Promise<number> {
     const id = ids[i];
     tx.del(audioKey(id), metaKey(id)).zrem(INDEX, id);
     if (v) tx.zrem(storyIndex(v.clusterId), id);
+    if (v?.linkId) tx.zrem(linkIndex(v.linkId), id);
     removed++;
   });
   if (removed) await tx.exec();
@@ -120,5 +138,6 @@ onCycleRotated((cycleId) => sweepVoices(cycleId));
 
 function toPublic(v: StoredVoice): PublicVoice {
   const { id, clusterId, cycleId, countryCode, emotion, picks, durationMs, createdAt, expiresAt } = v;
-  return { id, clusterId, cycleId, countryCode, emotion, picks, durationMs, createdAt, expiresAt };
+  // Clips stored before links existed have no linkId.
+  return { id, clusterId, linkId: v.linkId ?? null, cycleId, countryCode, emotion, picks, durationMs, createdAt, expiresAt };
 }

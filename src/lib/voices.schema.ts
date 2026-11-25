@@ -41,3 +41,20 @@ export function looksLikeAudio(buf: Buffer, mime: AudioMime): boolean {
       return buf.toString("latin1", 4, 8) === "ftyp";
   }
 }
+
+export type VoiceUpload = z.infer<typeof voiceUploadSchema>;
+
+/** Validates an upload body: the parsed fields and decoded audio, or the 400 body to send. */
+export function parseVoiceUpload(
+  body: unknown,
+): { ok: true; v: VoiceUpload; audio: Buffer } | { ok: false; error: Record<string, unknown> } {
+  const parsed = voiceUploadSchema.safeParse(body);
+  if (!parsed.success) return { ok: false, error: { error: "invalid_payload", issues: z.treeifyError(parsed.error) } };
+  const v = parsed.data;
+  if (v.duration_ms > MAX_DURATION_MS) return { ok: false, error: { error: "too_long", max_ms: MAX_DURATION_MS } };
+  if (v.audio_base64.length > MAX_AUDIO_BASE64) return { ok: false, error: { error: "too_large", max_bytes: MAX_AUDIO_BYTES } };
+  const audio = Buffer.from(v.audio_base64, "base64");
+  if (audio.length > MAX_AUDIO_BYTES) return { ok: false, error: { error: "too_large", max_bytes: MAX_AUDIO_BYTES } };
+  if (!looksLikeAudio(audio, v.mime)) return { ok: false, error: { error: "not_audio" } };
+  return { ok: true, v, audio };
+}
