@@ -54,11 +54,13 @@ model ClusterNode {
   articles       ArticleLink[]
   ratings        StoryRating[]
   links          SourceLink[]
+  participants   Participant[]
 
   @@index([cycleId, articleCount(sort: Desc)])
 }
 
-/// The six reader indicators. Each rating picks exactly two.
+/// The reader indicators. Story ratings pick exactly two of the first six; a claim (link)
+/// takes one of all seven, where "unrel" (Not related) marks an off-topic claim.
 enum RatingIndicator {
   mis
   bias
@@ -66,6 +68,7 @@ enum RatingIndicator {
   trust
   acc
   rec
+  unrel
 }
 
 /// One anonymous reader's rating of a story. Rating again replaces the earlier picks.
@@ -109,6 +112,8 @@ model SourceLink {
   createdAt DateTime    @default(now())
   adds      LinkAdd[]
   marks     LinkMark[]
+  reports   LinkReport[]
+  tallies   VoiceTally[]
 
   // Hand-written in the migration: UNIQUE NULLS NOT DISTINCT ("clusterId", "parentId", stance, url).
   @@index([clusterId])
@@ -117,10 +122,12 @@ model SourceLink {
 
 /// One reader adding (or re-adding) a link. A link's weight is its number of adds.
 model LinkAdd {
-  linkId    String
-  link      SourceLink @relation(fields: [linkId], references: [id], onDelete: Cascade)
-  raterHash String     @db.Char(64)
-  createdAt DateTime   @default(now())
+  linkId      String
+  link        SourceLink @relation(fields: [linkId], references: [id], onDelete: Cascade)
+  raterHash   String     @db.Char(64)
+  /// The reader's home country, when the client sends it.
+  countryCode String?    @db.Char(2)
+  createdAt   DateTime   @default(now())
 
   @@id([linkId, raterHash])
 }
@@ -134,11 +141,57 @@ model LinkMark {
   mark         RatingIndicator
   /// Required for a "lie" mark: the reader's source for calling it a fabrication.
   lieSourceUrl String?
+  /// The reader's home country, when the client sends it.
+  countryCode  String?         @db.Char(2)
   createdAt    DateTime        @default(now())
   updatedAt    DateTime        @updatedAt
 
   @@unique([linkId, raterHash])
   @@index([linkId])
+  @@index([updatedAt])
+}
+
+/// One reader's report on a claim. Nothing is deleted: at REPORT_SINK_AT reports a claim
+/// moves below the others.
+model LinkReport {
+  linkId    String
+  link      SourceLink @relation(fields: [linkId], references: [id], onDelete: Cascade)
+  raterHash String     @db.Char(64)
+  createdAt DateTime   @default(now())
+
+  @@id([linkId, raterHash])
+}
+
+/// What voices on a claim carried, counted per hour: their feeling, the status their speaker
+/// picked ("" for none) and the speaker's country. Clips are deleted after 30 minutes; these
+/// counts stay. No audio and no reader id are kept here.
+model VoiceTally {
+  linkId      String
+  link        SourceLink @relation(fields: [linkId], references: [id], onDelete: Cascade)
+  /// Start of the UTC hour the voices were posted in.
+  hour        DateTime
+  emotion     String
+  status      String
+  countryCode String     @db.Char(2)
+  count       Int        @default(0)
+
+  @@id([linkId, hour, emotion, status, countryCode])
+  @@index([hour])
+}
+
+/// Someone who joined a story (added, marked, reported or spoke on a claim), and where from.
+/// Feeds "Who joined", to expose campaigns and foreign influence.
+model Participant {
+  clusterId   String
+  cluster     ClusterNode @relation(fields: [clusterId], references: [id], onDelete: Cascade)
+  raterHash   String      @db.Char(64)
+  /// Last home country the reader's client sent; null if it never did.
+  countryCode String?     @db.Char(2)
+  firstAt     DateTime    @default(now())
+  lastAt      DateTime    @default(now())
+
+  @@id([clusterId, raterHash])
+  @@index([clusterId, countryCode])
 }
 
 model ArticleLink {

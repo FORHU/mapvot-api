@@ -45,6 +45,19 @@ describe("voiceUploadSchema", () => {
     expect(voiceUploadSchema.safeParse(body({ duration_ms: 200 })).success).to.equal(false);
     expect(voiceUploadSchema.safeParse(body({ audio_base64: "not base64!" })).success).to.equal(false);
   });
+  it("takes the six v3 feelings, and stores pre-v3 ones as their nearest", () => {
+    for (const e of ["Angry", "Sad", "Frustrated", "Overwhelmed", "Hopeful", "Happy"]) {
+      expect(voiceUploadSchema.safeParse(body({ emotion: e })).data?.emotion).to.equal(e);
+    }
+    expect(voiceUploadSchema.safeParse(body({ emotion: "Worried" })).data?.emotion).to.equal("Overwhelmed");
+    expect(voiceUploadSchema.safeParse(body({ emotion: "Relieved" })).data?.emotion).to.equal("Happy");
+  });
+  it("takes an optional status from the six indicators, never Not related", () => {
+    expect(voiceUploadSchema.safeParse(body({ status: "bias" })).data?.status).to.equal("bias");
+    expect(voiceUploadSchema.safeParse(body()).data?.status).to.equal(undefined);
+    expect(voiceUploadSchema.safeParse(body({ status: "unrel" })).success).to.equal(false);
+    expect(voiceUploadSchema.safeParse(body({ status: "great" })).success).to.equal(false);
+  });
 });
 
 describe("looksLikeAudio", () => {
@@ -88,7 +101,7 @@ const testRedis = process.env.TEST_REDIS_URL;
   });
 
   beforeEach(async () => {
-    const keys = await redis.keys("mapvot:voice*");
+    const keys = [...(await redis.keys("mapvot:voice*")), ...(await redis.keys("mapvot:vlimit:*"))];
     if (keys.length) await redis.del(...keys);
     await prisma.cycle.deleteMany();
     const { getOrRotateActiveCycle } = await import("../src/lib/cycle");
@@ -208,6 +221,73 @@ const testRedis = process.env.TEST_REDIS_URL;
   it("rate-limits uploads from one user (429)", async () => {
     for (let i = 0; i < 6; i++) expect((await upload()).status).to.equal(201);
     expect((await upload()).status).to.equal(429);
+  });
+
+  /** A claim on the test story, and an upload to it. */
+  const claim = async () =>
+    (
+      await request(app)
+        .post(`/api/clusters/${clusterId}/links`)
+        .set("x-mapvot-rater", randomUUID())
+        .send({ url: `https://news.example.com/${randomUUID()}`, stance: "against" })
+    ).body.link.id as string;
+  const uploadTo = (linkId: string, b: object = body(), rater = randomUUID()) =>
+    request(app)
+      .post(`/api/links/${linkId}/voices`)
+      .set("x-mapvot-rater", rater)
+      .set("x-mapvot-app-key", "test-app-key")
+      .set("x-mapvot-client-ip", `10.1.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}`)
+      .send(b);
+
+  it("keeps a voice's status, and its feeling after the clip is deleted", async () => {
+    const linkId = await claim();
+    const res = await uploadTo(linkId, body({ emotion: "Sad", status: "bias", country_code: "us" }));
+    expect(res.status).to.equal(201);
+    expect(res.body.voice).to.include({ linkId, emotion: "Sad", status: "bias", reports: 0 });
+    expect(res.body.voiceQuota).to.include({ limit: 5, left: 4 });
+
+    await redis.del(`mapvot:voice:${res.body.voice.id}:audio`, `mapvot:voice:${res.body.voice.id}:meta`);
+    const link = (await request(app).get(`/api/links/${linkId}`)).body.link;
+    expect(link.feelings.Sad).to.equal(1);
+    expect(link.voiceMarks.bias).to.equal(1);
+    const joined = (await request(app).get(`/api/clusters/${clusterId}/participants`)).body;
+    expect(joined.countries.map((c: { countryCode: string }) => c.countryCode)).to.include("US");
+  });
+
+  it("allows five voices per reader per claim every 30 minutes; other claims count apart", async () => {
+    const [a, b] = [await claim(), await claim()];
+    const reader = randomUUID();
+    for (let i = 0; i < 5; i++) expect((await uploadTo(a, body(), reader)).status).to.equal(201);
+    const sixth = await uploadTo(a, body(), reader);
+    expect(sixth.status).to.equal(429);
+    expect(sixth.body).to.include({ error: "voice_limit", limit: 5 });
+    expect(sixth.body.next_at).to.be.greaterThan(Date.now() + 29 * 60 * 1000);
+    expect((await uploadTo(b, body(), reader)).status).to.equal(201);
+    expect((await uploadTo(a, body(), randomUUID())).status).to.equal(201);
+    const quota = (await request(app).get(`/api/links/${a}`).set("x-mapvot-rater", reader)).body.voiceQuota;
+    expect(quota).to.include({ limit: 5, left: 0 });
+  });
+
+  it("filters a claim's voices by feeling and status, and sinks reported ones", async () => {
+    const linkId = await claim();
+    const angry = (await uploadTo(linkId, body({ emotion: "Angry", status: "lie" }))).body.voice.id as string;
+    await uploadTo(linkId, body({ emotion: "Hopeful", status: "trust" }));
+    const only = await request(app).get(`/api/links/${linkId}/voices?emotion=Angry`);
+    expect(only.body.voices.map((v: { id: string }) => v.id)).to.deep.equal([angry]);
+    expect((await request(app).get(`/api/links/${linkId}/voices?status=trust`)).body.count).to.equal(1);
+    expect((await request(app).get(`/api/links/${linkId}/voices?emotion=Smug`)).status).to.equal(400);
+
+    const reporter = randomUUID();
+    for (const r of [reporter, randomUUID(), randomUUID()]) {
+      const rep = await request(app).post(`/api/voices/${angry}/reports`).set("x-mapvot-rater", r);
+      expect(rep.status).to.equal(201);
+    }
+    const list = (await request(app).get(`/api/links/${linkId}/voices`).set("x-mapvot-rater", reporter)).body.voices;
+    expect(list[list.length - 1]).to.deep.include({ id: angry, reports: 3, mine: { own: false, reported: true } });
+    const back = await request(app).delete(`/api/voices/${angry}/reports`).set("x-mapvot-rater", reporter);
+    expect(back.body.voice.reports).to.equal(2);
+    expect(await redis.ttl(`mapvot:voice:${angry}:reports`)).to.be.within(29 * 60, 30 * 60);
+    expect((await request(app).post(`/api/voices/${randomUUID()}/reports`).set("x-mapvot-rater", reporter)).status).to.equal(404);
   });
 
   it("sweepVoices keeps the active cycle's clips", async () => {

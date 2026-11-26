@@ -10,6 +10,7 @@ import { listStoryVoices, saveVoice } from "../lib/voices";
 import { parseVoiceUpload } from "../lib/voices.schema";
 import { liveStory } from "../lib/live-story";
 import { addLink, getStoryHistory, listLinks } from "../lib/links";
+import { getCycleHistory, getParticipants, getTrending } from "../lib/insights";
 import { linkCreateSchema, normalizeUrl } from "../lib/links.schema";
 
 const router = express.Router();
@@ -149,6 +150,7 @@ router.post("/:id/voices", voiceLimiter, async (req: Request, res: Response) => 
         countryCode: v.country_code,
         emotion: v.emotion,
         picks: v.picks ?? [],
+        status: null,
         durationMs: v.duration_ms,
         mime: v.mime,
         raterHash: hashRater(rater.data),
@@ -225,6 +227,7 @@ router.post("/:id/links", linkLimiter, async (req: Request, res: Response) => {
         title: parsed.data.title ?? null,
       },
       hashRater(rater.data),
+      parsed.data.country_code ?? null,
     );
     switch (result.kind) {
       case "parent_not_found":
@@ -238,6 +241,59 @@ router.post("/:id/links", linkLimiter, async (req: Request, res: Response) => {
     }
   } catch (err) {
     console.error(`[links] add to cluster ${clusterId} error`, err);
+    return res.status(500).json({ error: "internal_error" });
+  }
+});
+
+/**
+ * GET /api/clusters/:id/participants — Who joined: everyone who added, marked, reported or spoke
+ * on a claim, by home country (as their client sent it), to expose campaigns and foreign influence.
+ */
+router.get("/:id/participants", async (req: Request, res: Response) => {
+  const clusterId = req.params.id;
+  try {
+    const exists = await prisma.clusterNode.findUnique({ where: { id: clusterId }, select: { id: true } });
+    if (!exists) return res.status(404).json({ error: "not_found" });
+    return res.json({ clusterId, ...(await getParticipants(clusterId)) });
+  } catch (err) {
+    console.error(`[participants] cluster ${clusterId} error`, err);
+    return res.status(500).json({ error: "internal_error" });
+  }
+});
+
+/**
+ * GET /api/clusters/:id/trending?limit=5 — the story's hottest claims by votes, voices and new
+ * claims in the last hour (votes + voices×3 + claims×8), each saying whether it's rising, and the
+ * whole story's activity in that hour.
+ */
+router.get("/:id/trending", async (req: Request, res: Response) => {
+  const limit = Math.min(Math.max(Number(req.query.limit) || 5, 1), 20);
+  const clusterId = req.params.id;
+  try {
+    const exists = await prisma.clusterNode.findUnique({ where: { id: clusterId }, select: { id: true } });
+    if (!exists) return res.status(404).json({ error: "not_found" });
+    res.set("Cache-Control", "no-store");
+    return res.json({ clusterId, ...(await getTrending(clusterId, limit)) });
+  } catch (err) {
+    console.error(`[trending] cluster ${clusterId} error`, err);
+    return res.status(500).json({ error: "internal_error" });
+  }
+});
+
+/**
+ * GET /api/clusters/:id/cycles?days=7 — the issue one 12-hour cycle at a time (each cycle's map
+ * starts empty; these numbers carry over): marks, claims by side and voice feelings, in total and
+ * by country. Works for stories from ended cycles too.
+ */
+router.get("/:id/cycles", async (req: Request, res: Response) => {
+  const days = Math.min(Math.max(Number(req.query.days) || 7, 1), 30);
+  const clusterId = req.params.id;
+  try {
+    const cycles = await getCycleHistory(clusterId, days);
+    if (!cycles) return res.status(404).json({ error: "not_found" });
+    return res.json({ clusterId, days, cycles });
+  } catch (err) {
+    console.error(`[cycles] cluster ${clusterId} error`, err);
     return res.status(500).json({ error: "internal_error" });
   }
 });
