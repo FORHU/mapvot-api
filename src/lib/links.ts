@@ -1,7 +1,10 @@
 import { randomUUID } from "crypto";
 import { prisma } from "./db";
 import { INDICATORS, type Indicator } from "./ratings.schema";
-import { MAX_LINK_DEPTH, MAX_LINKS_PER_STORY, type Stance } from "./links.schema";
+import { MARKS, MAX_LINK_DEPTH, MAX_LINKS_PER_STORY, REPORT_SINK_AT, topMark, zeroMarks, type Mark, type Stance } from "./links.schema";
+
+export { topMark, zeroMarks };
+import { EMOTIONS, type Emotion } from "./voices.schema";
 
 export interface LinkSummary {
   id: string;
@@ -15,15 +18,25 @@ export interface LinkSummary {
   createdAt: string;
   /** Readers who added this link (re-linking the same source counts +1, once per reader). */
   adds: number;
-  /** Readers who gave each mark (one mark per reader). */
-  marks: Record<Indicator, number>;
+  /** Readers who gave each status (one per reader), including "unrel" (Not related). */
+  marks: Record<Mark, number>;
   /** Number of links that answer this one. */
   childCount: number;
-  /** The asking reader's own add and mark, when the request named a reader. */
-  mine?: { added: boolean; mark: Indicator | null };
+  /** Readers who reported it. Nothing is deleted: reports only move it down. */
+  reports: number;
+  /** Reported REPORT_SINK_AT times or more, or marked Not related most: listed below the others. */
+  sunk: boolean;
+  /** Feelings of every voice ever posted on it, kept after each clip is deleted. */
+  feelings: Record<Emotion, number>;
+  /** Statuses voices were tagged with, counted apart from the marks (votes). */
+  voiceMarks: Record<Indicator, number>;
+  /** The asking reader's own add, mark and report, when the request named a reader. */
+  mine?: { added: boolean; mark: Mark | null; reported: boolean };
 }
 
-const zeroMarks = () => Object.fromEntries(INDICATORS.map((k) => [k, 0])) as Record<Indicator, number>;
+const zeroIndicators = () => Object.fromEntries(INDICATORS.map((k) => [k, 0])) as Record<Indicator, number>;
+export const zeroFeelings = () => Object.fromEntries(EMOTIONS.map((k) => [k, 0])) as Record<Emotion, number>;
+
 
 /** Every link in a story's map, flat (parentId gives the tree), most-added first. */
 export async function listLinks(clusterId: string, raterHash?: string): Promise<LinkSummary[]> {
@@ -40,35 +53,57 @@ async function summarize(where: { clusterId?: string; id?: string }, raterHash?:
   if (rows.length === 0) return [];
   const ids = rows.map((r) => r.id);
 
-  const [markRows, myAdds, myMarks] = await Promise.all([
+  const [markRows, reportRows, tallyRows, myAdds, myMarks, myReports] = await Promise.all([
     prisma.linkMark.groupBy({ by: ["linkId", "mark"], where: { linkId: { in: ids } }, _count: { _all: true } }),
+    prisma.linkReport.groupBy({ by: ["linkId"], where: { linkId: { in: ids } }, _count: { _all: true } }),
+    prisma.voiceTally.groupBy({ by: ["linkId", "emotion", "status"], where: { linkId: { in: ids } }, _sum: { count: true } }),
     raterHash ? prisma.linkAdd.findMany({ where: { linkId: { in: ids }, raterHash }, select: { linkId: true } }) : [],
     raterHash
       ? prisma.linkMark.findMany({ where: { linkId: { in: ids }, raterHash }, select: { linkId: true, mark: true } })
       : [],
+    raterHash ? prisma.linkReport.findMany({ where: { linkId: { in: ids }, raterHash }, select: { linkId: true } }) : [],
   ]);
 
   const marks = new Map(ids.map((id) => [id, zeroMarks()]));
-  for (const m of markRows) marks.get(m.linkId)![m.mark as Indicator] = m._count._all;
+  for (const m of markRows) marks.get(m.linkId)![m.mark as Mark] = m._count._all;
+  const reports = new Map(reportRows.map((r) => [r.linkId, r._count._all]));
+  const feelings = new Map(ids.map((id) => [id, zeroFeelings()]));
+  const voiceMarks = new Map(ids.map((id) => [id, zeroIndicators()]));
+  for (const t of tallyRows) {
+    const n = t._sum.count ?? 0;
+    const f = feelings.get(t.linkId)!;
+    if (t.emotion in f) f[t.emotion as Emotion] += n;
+    const v = voiceMarks.get(t.linkId)!;
+    if (t.status in v) v[t.status as Indicator] += n;
+  }
   const added = new Set(myAdds.map((a) => a.linkId));
-  const mine = new Map(myMarks.map((m) => [m.linkId, m.mark as Indicator]));
+  const mine = new Map(myMarks.map((m) => [m.linkId, m.mark as Mark]));
+  const reported = new Set(myReports.map((r) => r.linkId));
 
   return rows
-    .map((r) => ({
-      id: r.id,
-      clusterId: r.clusterId,
-      parentId: r.parentId,
-      stance: r.stance as Stance,
-      url: r.url,
-      host: r.host,
-      title: r.title,
-      createdAt: r.createdAt.toISOString(),
-      adds: r._count.adds,
-      marks: marks.get(r.id)!,
-      childCount: r._count.children,
-      ...(raterHash ? { mine: { added: added.has(r.id), mark: mine.get(r.id) ?? null } } : {}),
-    }))
-    .sort((a, b) => b.adds - a.adds || totalMarks(b) - totalMarks(a));
+    .map((r) => {
+      const m = marks.get(r.id)!;
+      const rep = reports.get(r.id) ?? 0;
+      return {
+        id: r.id,
+        clusterId: r.clusterId,
+        parentId: r.parentId,
+        stance: r.stance as Stance,
+        url: r.url,
+        host: r.host,
+        title: r.title,
+        createdAt: r.createdAt.toISOString(),
+        adds: r._count.adds,
+        marks: m,
+        childCount: r._count.children,
+        reports: rep,
+        sunk: rep >= REPORT_SINK_AT || topMark(m) === "unrel",
+        feelings: feelings.get(r.id)!,
+        voiceMarks: voiceMarks.get(r.id)!,
+        ...(raterHash ? { mine: { added: added.has(r.id), mark: mine.get(r.id) ?? null, reported: reported.has(r.id) } } : {}),
+      };
+    })
+    .sort((a, b) => Number(a.sunk) - Number(b.sunk) || b.adds - a.adds || totalMarks(b) - totalMarks(a));
 }
 
 export const totalMarks = (l: Pick<LinkSummary, "marks">) => Object.values(l.marks).reduce((a, b) => a + b, 0);
@@ -90,6 +125,7 @@ export type AddLinkResult =
 export async function addLink(
   input: { clusterId: string; parentId: string | null; stance: Stance; url: string; host: string; title: string | null },
   raterHash: string,
+  countryCode: string | null = null,
 ): Promise<AddLinkResult> {
   const { clusterId, parentId, stance, url, host, title } = input;
 
@@ -114,9 +150,10 @@ export async function addLink(
 
   await prisma.linkAdd.upsert({
     where: { linkId_raterHash: { linkId: row.id, raterHash } },
-    create: { linkId: row.id, raterHash },
+    create: { linkId: row.id, raterHash, countryCode },
     update: {},
   });
+  await joinStory(clusterId, raterHash, countryCode);
 
   return { kind: "ok", link: (await getLink(row.id, raterHash))!, created: row.inserted };
 }
@@ -145,14 +182,50 @@ export async function linkStory(linkId: string): Promise<string | null> {
 }
 
 /** One reader's single mark on a link; marking again replaces the earlier mark. */
-export async function markLink(linkId: string, raterHash: string, mark: Indicator, lieSourceUrl: string | null) {
-  const data = { mark, lieSourceUrl: mark === "lie" ? lieSourceUrl : null };
+export async function markLink(
+  linkId: string,
+  raterHash: string,
+  mark: Mark,
+  lieSourceUrl: string | null,
+  story?: { clusterId: string; countryCode: string | null },
+) {
+  const data = { mark, lieSourceUrl: mark === "lie" ? lieSourceUrl : null, ...(story?.countryCode ? { countryCode: story.countryCode } : {}) };
   await prisma.linkMark.upsert({
     where: { linkId_raterHash: { linkId, raterHash } },
     create: { linkId, raterHash, ...data },
     update: data,
   });
+  if (story) await joinStory(story.clusterId, raterHash, story.countryCode);
   return (await getLink(linkId, raterHash))!;
+}
+
+/** A reader reports a claim (`on`) or takes the report back. Nothing is ever deleted. */
+export async function reportLink(linkId: string, clusterId: string, raterHash: string, on: boolean, countryCode: string | null) {
+  if (on) {
+    await prisma.linkReport.upsert({ where: { linkId_raterHash: { linkId, raterHash } }, create: { linkId, raterHash }, update: {} });
+    await joinStory(clusterId, raterHash, countryCode);
+  } else {
+    await prisma.linkReport.deleteMany({ where: { linkId, raterHash } });
+  }
+  return (await getLink(linkId, raterHash))!;
+}
+
+/** Counts what a voice on a claim carried, in its hour. Kept after the clip is deleted. */
+export async function tallyVoice(v: { linkId: string; emotion: string; status: string | null; countryCode: string; at: Date }) {
+  const hour = new Date(Math.floor(v.at.getTime() / 3_600_000) * 3_600_000);
+  await prisma.$executeRaw`
+    INSERT INTO "VoiceTally" ("linkId", hour, emotion, status, "countryCode", count)
+    VALUES (${v.linkId}, ${hour}, ${v.emotion}, ${v.status ?? ""}, ${v.countryCode}, 1)
+    ON CONFLICT ("linkId", hour, emotion, status, "countryCode") DO UPDATE SET count = "VoiceTally".count + 1`;
+}
+
+/** Records that a reader joined a story, and where they're from (the latest country they sent). */
+export async function joinStory(clusterId: string, raterHash: string, countryCode: string | null) {
+  await prisma.$executeRaw`
+    INSERT INTO "Participant" ("clusterId", "raterHash", "countryCode")
+    VALUES (${clusterId}, ${raterHash}, ${countryCode})
+    ON CONFLICT ("clusterId", "raterHash") DO UPDATE
+      SET "countryCode" = COALESCE(EXCLUDED."countryCode", "Participant"."countryCode"), "lastAt" = now()`;
 }
 
 /** Removes a reader's mark from a link (no-op if they hadn't marked it). */
@@ -173,7 +246,7 @@ export interface HistoryDay {
   low: number;
   close: number;
   /** Reader marks given to links on that day's stories. */
-  marks: Record<Indicator, number>;
+  marks: Record<Mark, number>;
 }
 
 /** Cosine similarity at which a story from another cycle counts as the same issue recurring. */
@@ -213,13 +286,13 @@ export async function getStoryHistory(clusterId: string, days: number): Promise<
 
   const allIds = rows.flatMap((r) => r.ids);
   const markRows = allIds.length
-    ? await prisma.$queryRaw<{ clusterId: string; mark: Indicator; n: number }[]>`
+    ? await prisma.$queryRaw<{ clusterId: string; mark: Mark; n: number }[]>`
         SELECT l."clusterId", m.mark::text AS mark, COUNT(*)::int AS n
         FROM "LinkMark" m JOIN "SourceLink" l ON l.id = m."linkId"
         WHERE l."clusterId" = ANY(${allIds})
         GROUP BY 1, 2`
     : [];
-  const byStory = new Map<string, Record<Indicator, number>>();
+  const byStory = new Map<string, Record<Mark, number>>();
   for (const m of markRows) {
     const t = byStory.get(m.clusterId) ?? zeroMarks();
     t[m.mark] = m.n;
@@ -228,7 +301,7 @@ export async function getStoryHistory(clusterId: string, days: number): Promise<
 
   return rows.map(({ ids, ...r }) => {
     const marks = zeroMarks();
-    for (const id of ids) for (const k of INDICATORS) marks[k] += byStory.get(id)?.[k] ?? 0;
+    for (const id of ids) for (const k of MARKS) marks[k] += byStory.get(id)?.[k] ?? 0;
     return { ...r, marks };
   });
 }

@@ -5,7 +5,7 @@
 import { expect } from "chai";
 import { after, before, beforeEach, describe, it } from "mocha";
 import { randomUUID } from "crypto";
-import { linkCreateSchema, markSchema, normalizeUrl } from "../src/lib/links.schema";
+import { linkCreateSchema, markSchema, normalizeUrl, topMark, zeroMarks } from "../src/lib/links.schema";
 
 describe("normalizeUrl", () => {
   it("collapses the same source to one form", () => {
@@ -28,6 +28,14 @@ describe("normalizeUrl", () => {
   });
 });
 
+describe("topMark", () => {
+  it("is the status with most marks, or null with none", () => {
+    expect(topMark(zeroMarks())).to.equal(null);
+    expect(topMark({ ...zeroMarks(), trust: 2, unrel: 5 })).to.equal("unrel");
+    expect(topMark({ ...zeroMarks(), bias: 3, lie: 3 })).to.equal("bias");
+  });
+});
+
 describe("link payloads", () => {
   it("needs a stance and accepts an optional parent", () => {
     expect(linkCreateSchema.safeParse({ url: "https://a.com" }).success).to.equal(false);
@@ -40,6 +48,12 @@ describe("link payloads", () => {
     expect(markSchema.safeParse({ mark: "great" }).success).to.equal(false);
     expect(markSchema.safeParse({ mark: "lie" }).success).to.equal(false);
     expect(markSchema.safeParse({ mark: "lie", lie_source_url: "https://example.org/proof" }).success).to.equal(true);
+  });
+  it("takes Not related as a seventh status, and a reader's country", () => {
+    expect(markSchema.safeParse({ mark: "unrel" }).success).to.equal(true);
+    expect(markSchema.safeParse({ mark: "trust", country_code: "ph" }).data?.country_code).to.equal("PH");
+    expect(markSchema.safeParse({ mark: "trust", country_code: "PHL" }).success).to.equal(false);
+    expect(linkCreateSchema.safeParse({ url: "https://a.com", stance: "support", country_code: "jp" }).data?.country_code).to.equal("JP");
   });
 });
 
@@ -136,7 +150,7 @@ const testUrl = process.env.TEST_DATABASE_URL;
     const res = await mark(link.id, { mark: "bias" }, reader);
     expect(res.status).to.equal(201);
     expect(res.body.link.marks).to.include({ trust: 0, bias: 1 });
-    expect(res.body.link.mine).to.deep.equal({ added: false, mark: "bias" });
+    expect(res.body.link.mine).to.deep.equal({ added: false, mark: "bias", reported: false });
 
     await mark(link.id, { mark: "acc" });
     const del = await request(app).delete(`/api/links/${link.id}/marks`).set("x-mapvot-rater", reader);
@@ -151,6 +165,86 @@ const testUrl = process.env.TEST_DATABASE_URL;
     await prisma.cycle.updateMany({ data: { isActive: false, endsAt: new Date(Date.now() - 1000) } });
     expect((await mark(link.id, { mark: "acc" })).status).to.equal(409);
     expect((await add({ url: "https://z.example.com", stance: "support" })).status).to.equal(409);
+  });
+
+  const report = (linkId: string, rater = randomUUID()) =>
+    request(app).post(`/api/links/${linkId}/reports`).set("x-mapvot-rater", rater).send({});
+
+  it("sinks claims marked Not related most, and claims with 10 reports, without deleting them", async () => {
+    const off = (await add({ url: "https://off.example.com", stance: "support" })).body.link;
+    const ok = (await add({ url: "https://ok.example.com", stance: "support" })).body.link;
+    const res = await mark(off.id, { mark: "unrel" });
+    expect(res.body.link).to.include({ sunk: true });
+    expect(res.body.link.marks.unrel).to.equal(1);
+
+    const reader = randomUUID();
+    const first = await report(ok.id, reader);
+    expect(first.status).to.equal(201);
+    expect(first.body.link).to.deep.include({ reports: 1, sunk: false });
+    expect(first.body.link.mine.reported).to.equal(true);
+    expect((await report(ok.id, reader)).body.link.reports).to.equal(1); // once per reader
+    for (let i = 0; i < 9; i++) await report(ok.id);
+    const list = (await request(app).get(`/api/clusters/${clusterId}/links`)).body.links;
+    expect(list).to.have.length(2);
+    expect(list.every((l: { sunk: boolean }) => l.sunk)).to.equal(true);
+    const back = await request(app).delete(`/api/links/${ok.id}/reports`).set("x-mapvot-rater", reader);
+    expect(back.body.link).to.deep.include({ reports: 9, sunk: false });
+    const after = (await request(app).get(`/api/clusters/${clusterId}/links`)).body.links;
+    expect(after[0].id).to.equal(ok.id); // sunk claims list last
+  });
+
+  it("counts who joined by home country", async () => {
+    const link = (await add({ url: "https://a.example.com", stance: "support", country_code: "ph" })).body.link;
+    await mark(link.id, { mark: "trust", country_code: "PH" });
+    await mark(link.id, { mark: "bias", country_code: "US" });
+    await mark(link.id, { mark: "acc" });
+    const res = await request(app).get(`/api/clusters/${clusterId}/participants`);
+    expect(res.status).to.equal(200);
+    expect(res.body).to.include({ total: 4, unknown: 1 });
+    expect(res.body.countries[0]).to.deep.equal({ countryCode: "PH", count: 2, share: 2 / 3 });
+    expect((await request(app).get(`/api/clusters/${randomUUID()}/participants`)).status).to.equal(404);
+  });
+
+  it("ranks what's trending by the last hour's votes and claims", async () => {
+    const hot = (await add({ url: "https://hot.example.com", stance: "against" })).body.link;
+    const calm = (await add({ url: "https://calm.example.com", stance: "support" })).body.link;
+    for (let i = 0; i < 3; i++) await mark(hot.id, { mark: "bias" });
+    await add({ url: "https://reply.example.com", stance: "support", parent_id: hot.id });
+    await mark(calm.id, { mark: "trust" });
+    const res = await request(app).get(`/api/clusters/${clusterId}/trending`);
+    expect(res.status).to.equal(200);
+    expect(res.body.activity).to.deep.equal({ votes: 4, voices: 0, links: 3 });
+    expect(res.body.links[0].link.id).to.equal(hot.id);
+    expect(res.body.links[0]).to.deep.include({ hour: { votes: 3, voices: 0, links: 1 }, hot: 11, rising: true });
+    expect(res.body.links.map((t: { link: { id: string } }) => t.link.id)).to.include(calm.id);
+  });
+
+  it("returns the issue per 12-hour cycle, in total and by country", async () => {
+    const link = (await add({ url: "https://a.example.com", stance: "against", country_code: "PH" })).body.link;
+    await mark(link.id, { mark: "lie", lie_source_url: "https://proof.example.org", country_code: "PH" });
+    await mark(link.id, { mark: "trust", country_code: "JP" });
+    const res = await request(app).get(`/api/clusters/${clusterId}/cycles?days=7`);
+    expect(res.status).to.equal(200);
+    expect(res.body.cycles).to.have.length(1);
+    const c = res.body.cycles[0];
+    expect(c).to.include({ clusterId, title: "Test story" });
+    expect(c.marks).to.include({ lie: 1, trust: 1 });
+    expect(c.claims).to.deep.equal({ against: 1, support: 0 });
+    expect(c.byCountry.marks.PH.lie).to.equal(1);
+    expect(c.byCountry.marks.JP.trust).to.equal(1);
+    expect(c.byCountry.claims.PH).to.deep.equal({ against: 1, support: 0 });
+    expect((await request(app).get(`/api/clusters/${randomUUID()}/cycles`)).status).to.equal(404);
+  });
+
+  it("lists a country's issues this month, live ones flagged", async () => {
+    const link = (await add({ url: "https://a.example.com", stance: "support" })).body.link;
+    await mark(link.id, { mark: "rec" });
+    const res = await request(app).get("/api/countries/ph/month?days=30");
+    expect(res.status).to.equal(200);
+    const row = res.body.issues.find((i: { clusterId: string }) => i.clusterId === clusterId);
+    expect(row).to.include({ title: "Test story", live: true, days: 1, cycles: 1, joined: 2 });
+    expect(row.marks.rec).to.equal(1);
+    expect((await request(app).get("/api/countries/philippines/month")).status).to.equal(404);
   });
 
   it("returns the story's daily mood history with its link marks", async () => {

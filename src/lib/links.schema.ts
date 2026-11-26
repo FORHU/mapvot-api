@@ -4,6 +4,31 @@ import { INDICATORS } from "./ratings.schema";
 export const STANCES = ["against", "support"] as const;
 export type Stance = (typeof STANCES)[number];
 
+/** A claim's statuses: the six story indicators plus "unrel" (Not related, off-topic). */
+export const MARKS = [...INDICATORS, "unrel"] as const;
+export type Mark = (typeof MARKS)[number];
+
+export const zeroMarks = () => Object.fromEntries(MARKS.map((k) => [k, 0])) as Record<Mark, number>;
+
+/** The status with the most marks, or null with none (ties go to the first in MARKS). */
+export function topMark(marks: Record<Mark, number>): Mark | null {
+  let best: Mark | null = null;
+  for (const k of MARKS) if (marks[k] > 0 && (best === null || marks[k] > marks[best])) best = k;
+  return best;
+}
+
+/** At this many reports a claim moves below the others; a voice moves down at VOICE_REPORT_SINK_AT. */
+export const REPORT_SINK_AT = 10;
+export const VOICE_REPORT_SINK_AT = 3;
+
+/** The reader's home country, two letters. Optional everywhere: it feeds "Who joined". */
+export const countryCodeSchema = z
+  .string()
+  .trim()
+  .length(2)
+  .regex(/^[a-z]{2}$/i)
+  .transform((c) => c.toUpperCase());
+
 /** Links can nest (a link's own links); deeper than this is refused to keep the map readable. */
 export const MAX_LINK_DEPTH = 4;
 /** Hard cap per story, so one story's map can't grow without bound. */
@@ -47,15 +72,20 @@ export const linkCreateSchema = z.object({
   /** The link this one answers; omit or null to attach to the headline. */
   parent_id: z.uuid().nullish(),
   title: z.string().trim().min(1).max(200).nullish(),
+  country_code: countryCodeSchema.nullish(),
 });
 
-/** Body of POST /api/links/:id/marks: exactly one of the six marks. */
+/** Body of POST /api/links/:id/marks: exactly one of the seven statuses. */
 export const markSchema = z
   .object({
-    mark: z.enum(INDICATORS),
+    mark: z.enum(MARKS),
     lie_source_url: z.url({ protocol: /^https?$/ }).max(2048).nullish(),
+    country_code: countryCodeSchema.nullish(),
   })
   .refine((m) => m.mark !== "lie" || !!m.lie_source_url, {
     message: "a lie mark needs a source link",
     path: ["lie_source_url"],
   });
+
+/** Body of POST /api/links/:id/reports and /api/voices/:id/reports (all optional). */
+export const reportSchema = z.object({ country_code: countryCodeSchema.nullish() });

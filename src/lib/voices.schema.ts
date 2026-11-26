@@ -9,7 +9,13 @@ export const MAX_AUDIO_BYTES = 400_000;
 export const MAX_AUDIO_BASE64 = Math.ceil(MAX_AUDIO_BYTES / 3) * 4;
 export const MAX_DURATION_MS = 20_000;
 
-export const EMOTIONS = ["Angry", "Frustrated", "Worried", "Hopeful", "Relieved"] as const;
+/** The six feelings a voice carries (MapVot v3). */
+export const EMOTIONS = ["Angry", "Sad", "Frustrated", "Overwhelmed", "Hopeful", "Happy"] as const;
+export type Emotion = (typeof EMOTIONS)[number];
+/** Feelings from before v3, still sent by older clients: stored as their nearest v3 feeling. */
+export const LEGACY_EMOTIONS = { Worried: "Overwhelmed", Relieved: "Happy" } as const satisfies Record<string, Emotion>;
+/** The status a speaker can tag their voice with: any of the six indicators (not "Not related"). */
+export const VOICE_STATUSES = INDICATORS;
 export const AUDIO_MIMES = ["audio/webm", "audio/ogg", "audio/mp4"] as const;
 export type AudioMime = (typeof AUDIO_MIMES)[number];
 
@@ -24,9 +30,13 @@ export const voiceUploadSchema = z.object({
   // Size is checked in the route, so an oversized clip gets a clear `too_large` error.
   audio_base64: z.base64().min(1),
   duration_ms: z.number().int().min(500),
-  emotion: z.enum(EMOTIONS),
+  emotion: z
+    .enum([...EMOTIONS, ...(Object.keys(LEGACY_EMOTIONS) as (keyof typeof LEGACY_EMOTIONS)[])])
+    .transform((e): Emotion => (e in LEGACY_EMOTIONS ? LEGACY_EMOTIONS[e as keyof typeof LEGACY_EMOTIONS] : (e as Emotion))),
   country_code: z.string().trim().length(2).toUpperCase(),
   picks: z.array(z.enum(INDICATORS)).length(2).optional(),
+  /** How the speaker marks the claim they speak to (voices on claims only). */
+  status: z.enum(VOICE_STATUSES).nullish(),
 });
 
 /** Checks the file really is the container it claims to be (by magic bytes), not just its label. */
