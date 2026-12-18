@@ -1,5 +1,6 @@
 import { SendMailOptions, createTransport } from "nodemailer";
 import { MAILER_EMAIL, MAILER_PASSWORD, MAILER_TRANSPORT_HOST, MAILER_TRANSPORT_PORT, MAILER_TRANSPORT_SECURE } from "../config";
+import logger from "./logger";
 
 export async function sendEmail({ to, subject, text, html }: { to: string; subject: string; text?: string; html?: string }): Promise<string> {
   const transporter = createTransport({
@@ -12,7 +13,7 @@ export async function sendEmail({ to, subject, text, html }: { to: string; subje
     },
   });
 
-  console.log(MAILER_EMAIL, MAILER_PASSWORD, MAILER_TRANSPORT_HOST, MAILER_TRANSPORT_PORT);
+  logger.debug("sending email", { scope: "mailer", host: MAILER_TRANSPORT_HOST, port: MAILER_TRANSPORT_PORT, subject });
 
   const mailOptions: SendMailOptions = {
     from: `Seven 365 <${MAILER_EMAIL}>`,

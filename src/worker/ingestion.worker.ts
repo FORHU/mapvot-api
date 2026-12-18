@@ -6,6 +6,9 @@ import { queuedArticleSchema } from "../lib/news.schema";
 import { usingFallbackEmbeddings } from "../lib/embeddings";
 import { prisma } from "../lib/db";
 import { redis } from "../lib/redis";
+import logger from "../utils/logger";
+
+const log = logger.child({ scope: "worker" });
 
 const controller = new AbortController();
 let stopping = false;
@@ -24,15 +27,19 @@ async function handleMessage(msg: Message): Promise<void> {
 
     const detail =
       outcome.kind === "attached" ? `sim=${outcome.similarity.toFixed(3)}` : "";
-    console.log(`[worker] ${outcome.kind.padEnd(16)} cluster=${outcome.clusterId} ${detail} :: ${article.title}`);
+    log.info(`${outcome.kind.padEnd(16)} cluster=${outcome.clusterId} ${detail} :: ${article.title}`, {
+      outcome: outcome.kind,
+      clusterId: outcome.clusterId,
+      messageId: msg.MessageId,
+    });
   } catch (err) {
-    console.error(`[worker] failed message ${msg.MessageId} (attempt ${attempt}); leaving for retry`, err);
+    log.error(`failed message ${msg.MessageId} (attempt ${attempt}); leaving for retry`, { messageId: msg.MessageId, attempt, err });
   }
 }
 
 async function run(): Promise<void> {
-  console.log(
-    `[worker] polling ${newsQueueUrl()} (threshold=${SIMILARITY_THRESHOLD}, ` +
+  log.info(
+    `polling ${newsQueueUrl()} (threshold=${SIMILARITY_THRESHOLD}, ` +
       `embeddings=${usingFallbackEmbeddings() ? "lexical-fallback" : "openai"})`,
   );
 
@@ -42,7 +49,7 @@ async function run(): Promise<void> {
       messages = await pollNewsQueue(controller.signal);
     } catch (err) {
       if (stopping) break;
-      console.error("[worker] poll error, retrying in 5s", err);
+      log.error("poll error, retrying in 5s", { err });
       await new Promise((r) => setTimeout(r, 5000));
       continue;
     }
@@ -54,16 +61,17 @@ async function run(): Promise<void> {
 async function shutdown(signal: string): Promise<void> {
   if (stopping) return;
   stopping = true;
-  console.log(`[worker] ${signal} received, shutting down`);
+  log.info(`${signal} received, shutting down`);
   controller.abort();
 }
 
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("unhandledRejection", (err) => log.error("unhandled promise rejection", { err }));
 
 run()
   .catch((err) => {
-    console.error("[worker] fatal", err);
+    log.error("fatal", { err });
     process.exitCode = 1;
   })
   .finally(async () => {

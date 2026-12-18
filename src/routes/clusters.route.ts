@@ -43,7 +43,7 @@ router.get("/", async (req: Request, res: Response) => {
       clusters: clusters.map((c) => ({ ...c, ratings: ratings.get(c.id), linkCount: links.get(c.id) ?? 0 })),
     });
   } catch (err) {
-    console.error("[clusters] error", err);
+    req.log.error("[clusters] error", { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -92,7 +92,7 @@ router.post("/:id/ratings", ratingLimiter, async (req: Request, res: Response) =
     const summary = (await getRatingSummaries([clusterId])).get(clusterId);
     return res.status(201).json({ clusterId, picks, ratings: summary });
   } catch (err) {
-    console.error(`[ratings] cluster ${clusterId} error`, err);
+    req.log.error(`[ratings] cluster ${clusterId} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -119,7 +119,7 @@ router.get("/:id/voices", async (req: Request, res: Response) => {
     res.set("Cache-Control", "no-store");
     return res.json({ clusterId, cycleId: cycle.id, count: voices.length, voices });
   } catch (err) {
-    console.error(`[voices] list for cluster ${clusterId} error`, err);
+    req.log.error(`[voices] list for cluster ${clusterId} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -159,7 +159,7 @@ router.post("/:id/voices", voiceLimiter, async (req: Request, res: Response) => 
     );
     return res.status(201).json({ voice });
   } catch (err) {
-    console.error(`[voices] upload for cluster ${clusterId} error`, err);
+    req.log.error(`[voices] upload for cluster ${clusterId} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -192,7 +192,7 @@ router.get("/:id/links", async (req: Request, res: Response) => {
     res.set("Cache-Control", "no-store");
     return res.json({ clusterId, count: links.length, links });
   } catch (err) {
-    console.error(`[links] list for cluster ${clusterId} error`, err);
+    req.log.error(`[links] list for cluster ${clusterId} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -240,7 +240,7 @@ router.post("/:id/links", linkLimiter, async (req: Request, res: Response) => {
         return res.status(result.created ? 201 : 200).json({ link: result.link, created: result.created });
     }
   } catch (err) {
-    console.error(`[links] add to cluster ${clusterId} error`, err);
+    req.log.error(`[links] add to cluster ${clusterId} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -256,7 +256,7 @@ router.get("/:id/participants", async (req: Request, res: Response) => {
     if (!exists) return res.status(404).json({ error: "not_found" });
     return res.json({ clusterId, ...(await getParticipants(clusterId)) });
   } catch (err) {
-    console.error(`[participants] cluster ${clusterId} error`, err);
+    req.log.error(`[participants] cluster ${clusterId} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -275,7 +275,7 @@ router.get("/:id/trending", async (req: Request, res: Response) => {
     res.set("Cache-Control", "no-store");
     return res.json({ clusterId, ...(await getTrending(clusterId, limit)) });
   } catch (err) {
-    console.error(`[trending] cluster ${clusterId} error`, err);
+    req.log.error(`[trending] cluster ${clusterId} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -293,7 +293,7 @@ router.get("/:id/cycles", async (req: Request, res: Response) => {
     if (!cycles) return res.status(404).json({ error: "not_found" });
     return res.json({ clusterId, days, cycles });
   } catch (err) {
-    console.error(`[cycles] cluster ${clusterId} error`, err);
+    req.log.error(`[cycles] cluster ${clusterId} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -311,7 +311,7 @@ router.get("/:id/history", async (req: Request, res: Response) => {
     if (!history) return res.status(404).json({ error: "not_found" });
     return res.json({ clusterId, days, history });
   } catch (err) {
-    console.error(`[history] cluster ${clusterId} error`, err);
+    req.log.error(`[history] cluster ${clusterId} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });

@@ -2,18 +2,20 @@
 import express from "express";
 import rateLimit from "express-rate-limit";
 import helmet from "helmet";
-import { connectToMongo } from "./utils/mongo";
 import router from "./routes";
 import { isDev } from "./config";
-import setup from "./setup";
 import cors from "cors";
 import { isTrustedApp } from "./middleware/trusted-app";
 import { createServer } from "http";
+import { requestLogger } from "./middleware/request-logger.middleware";
+import logger from "./utils/logger";
 import { Server } from "socket.io";
 
 const app = express();
 
 app.set("trust proxy", 1);
+
+app.use(requestLogger);
 
 app.use(
   cors({
@@ -52,6 +54,13 @@ app.use((err: { type?: string }, req: express.Request, res: express.Response, ne
   return next(err);
 });
 
+// Anything a route threw or passed to next(err) without answering ends here.
+app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  (req.log ?? logger).error(`unhandled error on ${req.method} ${req.originalUrl}`, { err });
+  if (res.headersSent) return next(err);
+  return res.status(500).json({ error: "internal_error", requestId: req.id });
+});
+
 const server = createServer(app);
 
 export const io = new Server(server, {
@@ -66,14 +75,8 @@ import events from "./events";
 
 events(io);
 
-// Connect to MongoDB
-connectToMongo()
-  .then(() => {
-    // Run setup
-    setup();
-  })
-  .catch((err) => {
-    console.log(err);
-  });
+// No MongoDB connection here: MapVot's data lives in Postgres (Prisma, src/lib/db.ts) and Redis
+// (src/lib/redis.ts). The old template's connectToMongo() and setup() are only used by the
+// unmounted todo routes, and in the deployed container they just failed against localhost:27017.
 
 export default server;

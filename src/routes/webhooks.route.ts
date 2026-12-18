@@ -39,7 +39,7 @@ router.post("/news", async (req: Request, res: Response) => {
     await Promise.all(failed.map((f) => releaseArticleUrl(f.item.source_url)));
 
     if (failed.length > 0 && queued.length === 0) {
-      console.error(`[webhook] batch ${batch_id}: enqueue failed`, failed[0].reason);
+      req.log.error(`[webhook] batch ${batch_id}: enqueue failed`, { err: failed[0].reason });
       return res.status(503).json({ error: "queue_unavailable", batch_id });
     }
 
@@ -51,7 +51,7 @@ router.post("/news", async (req: Request, res: Response) => {
       ...(failed.length > 0 ? { failed: failed.map((f) => f.item.source_url) } : {}),
     });
   } catch (err) {
-    console.error(`[webhook] batch ${batch_id} error`, err);
+    req.log.error(`[webhook] batch ${batch_id} error`, { err });
     return res.status(500).json({ error: "internal_error", batch_id });
   }
 });

@@ -21,7 +21,7 @@ router.get("/:cc/month", async (req: Request, res: Response) => {
     const issues = await getCountryMonth(cc.data, days);
     return res.json({ countryCode: cc.data, days, count: issues.length, issues });
   } catch (err) {
-    console.error(`[month] country ${cc.data} error`, err);
+    req.log.error(`[month] country ${cc.data} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
