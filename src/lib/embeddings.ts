@@ -1,3 +1,4 @@
+import logger from "../utils/logger";
 import "dotenv/config";
 import { createHash } from "crypto";
 import OpenAI from "openai";
@@ -24,8 +25,9 @@ export function usingFallbackEmbeddings(): boolean {
 export async function embedText(text: string): Promise<number[]> {
   if (usingFallbackEmbeddings()) {
     if (!warnedFallback) {
-      console.warn(
-        "[embeddings] OPENAI_API_KEY not set or not a real key (sk-...) — using deterministic lexical fallback embeddings",
+      logger.warn(
+        "OPENAI_API_KEY not set or not a real key (sk-...) — using deterministic lexical fallback embeddings",
+        { scope: "embeddings" },
       );
       warnedFallback = true;
     }

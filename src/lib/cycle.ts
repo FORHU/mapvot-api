@@ -1,3 +1,4 @@
+import logger from "../utils/logger";
 import { prisma } from "./db";
 import type { Cycle } from "../generated/prisma/client";
 
@@ -35,7 +36,7 @@ export async function getOrRotateActiveCycle(now: Date = new Date()): Promise<Cy
         try {
           await fn(cycle.id);
         } catch (err) {
-          console.error("[cycle] rotation listener failed", err);
+          logger.error("rotation listener failed", { scope: "cycle", cycleId: cycle.id, err });
         }
       }),
     );

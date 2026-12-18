@@ -43,7 +43,7 @@ router.get("/:id", async (req: Request, res: Response) => {
     const q = await voiceQuota(link.id, hash);
     return res.json({ link, voiceQuota: { limit: VOICES_PER_LINK, left: q.left, nextAt: q.nextAt } });
   } catch (err) {
-    console.error(`[links] get ${req.params.id} error`, err);
+    req.log.error(`[links] get ${req.params.id} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -78,7 +78,7 @@ router.post("/:id/marks", markLimiter, async (req: Request, res: Response) => {
     });
     return res.status(201).json({ link });
   } catch (err) {
-    console.error(`[links] mark ${req.params.id} error`, err);
+    req.log.error(`[links] mark ${req.params.id} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -92,7 +92,7 @@ router.delete("/:id/marks", markLimiter, async (req: Request, res: Response) => 
     if (!live) return;
     return res.json({ link: await unmarkLink(live.linkId, hashRater(r.data)) });
   } catch (err) {
-    console.error(`[links] unmark ${req.params.id} error`, err);
+    req.log.error(`[links] unmark ${req.params.id} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -121,7 +121,7 @@ router.post("/:id/reports", reportLimiter, async (req: Request, res: Response) =
     const link = await reportLink(live.linkId, live.clusterId, hashRater(r.data), true, parsed.data.country_code ?? null);
     return res.status(201).json({ link });
   } catch (err) {
-    console.error(`[links] report ${req.params.id} error`, err);
+    req.log.error(`[links] report ${req.params.id} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -134,7 +134,7 @@ router.delete("/:id/reports", reportLimiter, async (req: Request, res: Response)
     if (!live) return;
     return res.json({ link: await reportLink(live.linkId, live.clusterId, hashRater(r.data), false, null) });
   } catch (err) {
-    console.error(`[links] unreport ${req.params.id} error`, err);
+    req.log.error(`[links] unreport ${req.params.id} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -160,7 +160,7 @@ router.get("/:id/voices", async (req: Request, res: Response) => {
     res.set("Cache-Control", "no-store");
     return res.json({ linkId: live.linkId, cycleId: live.cycle.id, count: voices.length, voices });
   } catch (err) {
-    console.error(`[voices] list for link ${req.params.id} error`, err);
+    req.log.error(`[voices] list for link ${req.params.id} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -214,7 +214,7 @@ router.post("/:id/voices", voiceLimiter, async (req: Request, res: Response) => 
     ]);
     return res.status(201).json({ voice, voiceQuota: { limit: VOICES_PER_LINK, left: quota.left - 1 } });
   } catch (err) {
-    console.error(`[voices] upload for link ${req.params.id} error`, err);
+    req.log.error(`[voices] upload for link ${req.params.id} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });

@@ -18,7 +18,7 @@ router.get("/", async (req: Request, res: Response) => {
     const voices = await listVoices(cycle.id, r.success ? hashRater(r.data) : undefined);
     return res.json({ cycleId: cycle.id, count: voices.length, voices });
   } catch (err) {
-    console.error("[voices] list error", err);
+    req.log.error("[voices] list error", { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -39,7 +39,7 @@ router.get("/:id/audio", async (req: Request, res: Response) => {
     });
     return res.send(clip.audio);
   } catch (err) {
-    console.error(`[voices] audio ${req.params.id} error`, err);
+    req.log.error(`[voices] audio ${req.params.id} error`, { err });
     return res.status(500).json({ error: "internal_error" });
   }
 });
@@ -68,7 +68,7 @@ for (const [method, on] of [["post", true], ["delete", false]] as const) {
       if (!voice) return res.status(404).json({ error: "not_found" });
       return res.status(on ? 201 : 200).json({ voice });
     } catch (err) {
-      console.error(`[voices] report ${req.params.id} error`, err);
+      req.log.error(`[voices] report ${req.params.id} error`, { err });
       return res.status(500).json({ error: "internal_error" });
     }
   });
